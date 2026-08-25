@@ -11,13 +11,20 @@ useless for product work.
 
 ## Two things to know before you start
 
-**1. SMS history is unrecoverable.** Aircall exposes no batch or historical
-endpoint for messages — only webhooks, from the moment you subscribe. Phase 0
-confirmed HubSpot cannot fill the gap either: there is no `COMMUNICATION` object
-in the portal, and notes contain human commentary rather than message bodies
-(see [`docs/PHASE0_FINDINGS.md`](docs/PHASE0_FINDINGS.md)). At ~25,000
-messages/month that is **~5,900 lost per week** the listener is not running. Start
-it before anything else:
+**1. Aircall has no historical SMS endpoint — but HubSpot logs SMS bodies.**
+Aircall itself delivers messages only by webhook, from the moment you subscribe.
+HubSpot stores them as `COMMUNICATION` objects ("Logged SMS") with the full body
+and a direct transaction association, which makes a backfill possible. Confirm the
+depth before relying on it:
+
+```bash
+python -m pipeline.ingest.hubspot_communications --probe
+```
+
+Compare the implied monthly rate against your ~25,290/month. A close match means a
+full backfill; a large shortfall means HubSpot logs only some texts and the
+webhook covers the rest. Either way the webhook is what captures messages in real
+time, so start it early:
 
 ```bash
 make db-up migrate
@@ -59,12 +66,14 @@ make pipeline      # incremental run
 |---|---|---|
 | Calls | `pipeline.ingest.calls` | Backfills call metadata; downloads recordings inline; checkpoints per window so an interrupted run resumes |
 | Webhook | `pipeline.ingest.webhook` | The only source of SMS. Persists raw payloads before parsing, so a projection bug never costs a message |
-| HubSpot | `pipeline.ingest.hubspot` | Deals, contacts, associations. Supplies status, pre-transaction flag, and timing |
+| HubSpot | `pipeline.ingest.hubspot` | Deals and contacts |
+| Transactions | `pipeline.ingest.hubspot_transactions` | The Caramel transaction record — status, pre-transaction flag, buyer paid date, payment processor |
+| Communications | `pipeline.ingest.hubspot_communications` | Logged SMS bodies, associated straight to transactions |
 | Threading | `pipeline.ingest.threading` | Groups messages into conversations (~25k messages → ~3.2k threads) |
 | Transcription | `pipeline.transcribe.scribe` | ElevenLabs Scribe v2, diarized. Skips calls <30s unless voicemail |
 | Redaction | `pipeline.privacy.redact` | Two-layer PII masking with semantic placeholders |
 | HubSpot calls | `pipeline.ingest.hubspot_calls` | Exact Aircall-call-id → deal mapping from the integration's engagements |
-| Resolution | `pipeline.resolve.transactions` | Exact CRM call link first, then phone → contact → deal with confidence scoring |
+| Resolution | `pipeline.resolve.transactions` | Stated CRM associations first, phone inference only as fallback |
 | Labeling | `pipeline.label.run` | Two-pass: cheap triage on everything, deep analysis on what carries signal |
 | Aggregation | `pipeline.analyze.aggregate` | Recurring issues with trend; ranked automation opportunities |
 | Publish | `pipeline.publish.to_supabase` | Redacted-only push for the hosted dashboard |

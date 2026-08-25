@@ -32,7 +32,10 @@ Persist in the URL so a filtered view is shareable.
 - **Surface** — `ebay_flow` · `caramel_flow` · `both` · `neither`; when a single
   surface is picked, reveal a sub-surface filter.
 - **Party** — `buyer` · `seller` · `dealer` · `both` · `unclear`.
-- **Transaction status** — from `transaction_status`.
+- **Transaction status** — `Pre-Transaction` · `Active` · `Inactive` · `Completed`.
+- **Payment processor** — `wire` · `clerq` · `cashiers_check` · `zelle`. Worth a
+  filter of its own: payment-method-specific friction is exactly the kind of
+  pattern this dashboard exists to surface.
 - **Pre-transaction** — tri-state: any / yes / no.
 - **Severity** — `blocking` · `high` · `medium` · `low`.
 

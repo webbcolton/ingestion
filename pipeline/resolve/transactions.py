@@ -6,14 +6,18 @@ across two parties (buyer and seller), and analyzing each contact separately is
 what makes conversation analytics useless for product work.
 
 Resolution order, most to least trustworthy:
-  0. `hubspot_call_link` — the Aircall<->HubSpot integration logged this exact
+  0. `crm_association` — HubSpot already associates this communication with a
+     Caramel transaction record. Nothing to infer: the CRM states the answer.
+     This is the primary path for SMS, since logged-SMS records carry a direct
+     transaction association. Confidence 1.0.
+  1. `hubspot_call_link` — the Aircall<->HubSpot integration logged this exact
      call against a deal, and embedded the Aircall call id in the engagement
-     body. This is an identity mapping, not an inference. Confidence 1.0.
-  1. `deal_contact_phone` — the phone belongs to a contact associated with a deal
+     body. Also an identity mapping. Confidence 1.0.
+  2. `deal_contact_phone` — the phone belongs to a contact associated with a deal
      whose open window contains the communication. Confidence 0.95.
-  2. `time_window` — phone matches a deal contact but the timestamp falls outside
+  3. `time_window` — phone matches a deal contact but the timestamp falls outside
      the deal window; nearest deal wins, with confidence decaying by distance.
-  3. `pseudo` — no deal matched. We synthesize a transaction from
+  4. `pseudo` — no deal matched. We synthesize a transaction from
      (phone, 30-day window) so the conversation is still analyzable rather than
      dropped, flagged clearly so it never masquerades as CRM truth.
 """
@@ -43,6 +47,42 @@ class Candidate:
     stage: str | None
     is_pre_transaction: bool | None
     amount: object
+
+
+def load_comm_associations() -> dict[tuple[str, str], str]:
+    """(comm_type, comm_id) -> transaction id, straight from HubSpot associations.
+
+    Covers SMS threads built from HubSpot communications, which carry the
+    transaction association on the record itself.
+    """
+    rows = fetch_all(
+        """SELECT id AS comm_id, hs_transaction_id
+           FROM sms_threads WHERE hs_transaction_id IS NOT NULL"""
+    )
+    return {("sms_thread", r["comm_id"]): f"txn:{r['hs_transaction_id']}" for r in rows}
+
+
+def load_transaction_facts() -> dict[str, Candidate]:
+    """Caramel transaction records, keyed by the `txn:<id>` form used downstream."""
+    rows = fetch_all(
+        """SELECT id, transaction_status, created_at, buyer_first_paid_date,
+                  buyer_payment_amount
+           FROM hubspot_transactions"""
+    )
+    facts = {}
+    for r in rows:
+        status = r["transaction_status"]
+        facts[f"txn:{r['id']}"] = Candidate(
+            deal_id=r["id"],
+            started_at=r["created_at"],
+            completed_at=r["buyer_first_paid_date"],
+            role="unknown",
+            stage=status,
+            is_pre_transaction=(status or "").strip().lower() == "pre-transaction"
+            if status else None,
+            amount=r["buyer_payment_amount"],
+        )
+    return facts
 
 
 def load_call_links() -> dict[str, tuple[str, str]]:
@@ -180,8 +220,10 @@ def resolve_all() -> dict:
     index = load_phone_index()
     call_links = load_call_links()
     deal_facts = load_deal_facts()
+    comm_assoc = load_comm_associations()
+    txn_facts = load_transaction_facts()
     stats = {
-        "matched": 0, "exact_call_link": 0, "pseudo": 0,
+        "matched": 0, "crm_association": 0, "exact_call_link": 0, "pseudo": 0,
         "low_confidence": 0, "unresolved": 0,
     }
 
@@ -190,13 +232,34 @@ def resolve_all() -> dict:
         SELECT 'call' AS comm_type, id::text AS comm_id, e164, started_at AS occurred_at
         FROM calls WHERE e164 IS NOT NULL
         UNION ALL
-        SELECT 'sms_thread', id, e164, started_at FROM sms_threads WHERE e164 IS NOT NULL
+        -- A HubSpot-sourced thread carries its transaction association directly and
+        -- may have no phone number at all, so it must not be filtered out on e164.
+        SELECT 'sms_thread', id, e164, started_at FROM sms_threads
+        WHERE e164 IS NOT NULL OR hs_transaction_id IS NOT NULL
         ORDER BY occurred_at
         """
     )
 
     with connect() as conn:
         for comm in comms:
+            # The CRM already knows. Nothing beats a stated association.
+            assoc_txn = comm_assoc.get((comm["comm_type"], comm["comm_id"]))
+            if assoc_txn and assoc_txn in txn_facts:
+                cand = txn_facts[assoc_txn]
+                with conn.cursor() as cur:
+                    cur.execute(
+                        LINK,
+                        {
+                            "transaction_id": assoc_txn,
+                            "comm_type": comm["comm_type"], "comm_id": comm["comm_id"],
+                            "party": "unknown", "match_method": "crm_association",
+                            "confidence": 1.0, "occurred_at": comm["occurred_at"],
+                        },
+                    )
+                stats["matched"] += 1
+                stats["crm_association"] += 1
+                continue
+
             # An exact CRM link for this call beats any phone-based inference.
             link = call_links.get(comm["comm_id"]) if comm["comm_type"] == "call" else None
             if link and link[0] in deal_facts:
@@ -257,12 +320,20 @@ def main() -> None:
     stats = resolve_all()
     total = stats["matched"] + stats["pseudo"]
     rate = (stats["matched"] / total * 100) if total else 0
+    exact = stats["crm_association"] + stats["exact_call_link"]
     log.info(
-        "resolved %d communications: %d to deals (%.1f%%) of which %d via exact "
-        "HubSpot call link, %d pseudo, %d low-confidence needing review, %d unresolved",
-        total, stats["matched"], rate, stats["exact_call_link"], stats["pseudo"],
+        "resolved %d communications: %d matched (%.1f%%) — %d by CRM association, "
+        "%d by Aircall call link, %d by phone inference; %d pseudo, "
+        "%d low-confidence needing review, %d unresolved",
+        total, stats["matched"], rate, stats["crm_association"],
+        stats["exact_call_link"], stats["matched"] - exact, stats["pseudo"],
         stats["low_confidence"], stats["unresolved"],
     )
+    if total:
+        log.info(
+            "  %.1f%% resolved by stated association rather than inference",
+            exact / total * 100,
+        )
 
 
 if __name__ == "__main__":

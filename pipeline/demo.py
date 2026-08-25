@@ -88,8 +88,32 @@ SMS = [
 ]
 
 
+# Caramel transaction records — the real unit of analysis. Status values are the
+# live enum: Pre-Transaction | Active | Inactive | Completed.
+TRANSACTIONS = [
+    # (id, status, created_days_ago, buyer_paid_days_ago, amount, processor, deal_id)
+    ("5xk3HUFW29ettgbQDCX1V1", "Completed", 41, 12, 28500, "wire", "9001"),
+    ("7bqmZTKW31ppfrGDCX2A9", "Pre-Transaction", 30, None, 15750, None, "9002"),
+    ("9cdnYRLX44qqgsHEDY3B7", "Inactive", 22, None, 42000, "zelle", "9003"),
+    ("2fghWPMY55rrhtIFEZ4C5", "Completed", 15, 3, 19250, "clerq", "9004"),
+    ("4jklVONZ66sskuJGFA5D3", "Active", 8, None, 33000, None, "9005"),
+]
+
+# Logged SMS from HubSpot, associated straight to a transaction — no phone match.
+HS_COMMUNICATIONS = [
+    ("hsc-1", "5xk3HUFW29ettgbQDCX1V1", "inbound", 37,
+     "Any update on the ID verification? Still getting rejected"),
+    ("hsc-2", "5xk3HUFW29ettgbQDCX1V1", "outbound", 37,
+     "Pushing it through manually now, sorry for the trouble"),
+    ("hsc-3", "9cdnYRLX44qqgsHEDY3B7", "inbound", 19,
+     "I'm ready to make the payment. Can you get the seller on a conference call "
+     "to figure out where the difficulties remain?"),
+]
+
+
 def seed() -> dict:
-    counts = {"deals": 0, "contacts": 0, "calls": 0, "transcripts": 0, "messages": 0}
+    counts = {"deals": 0, "contacts": 0, "calls": 0, "transcripts": 0,
+              "messages": 0, "transactions": 0, "hs_comms": 0}
     with connect() as conn, conn.cursor() as cur:
         for did, stage, amount, created_days, closed_days, ttype, is_pre in DEALS:
             cur.execute(
@@ -141,6 +165,60 @@ def seed() -> dict:
             counts["calls"] += 1
             counts["transcripts"] += 1
 
+        for tid, status, created_days, paid_days, amount, processor, deal_id in TRANSACTIONS:
+            created = NOW - timedelta(days=created_days)
+            paid = (NOW - timedelta(days=paid_days)) if paid_days else None
+            cur.execute(
+                """INSERT INTO hubspot_transactions (id, transaction_status, created_at,
+                       buyer_first_paid_date, buyer_payment_status,
+                       buyer_payment_processor, buyer_payment_amount, deal_ids, properties)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'{}')
+                   ON CONFLICT (id) DO UPDATE SET transaction_status = EXCLUDED.transaction_status""",
+                (tid, status, created, paid,
+                 "succeeded" if paid else "not_initiated", processor, amount, [deal_id]),
+            )
+            cur.execute(
+                """INSERT INTO transactions (id, source, hs_transaction_id, deal_id, status,
+                       is_pre_transaction, amount, started_at, completed_at,
+                       buyer_payment_status, buyer_payment_processor, phones)
+                   VALUES (%s,'hubspot_transaction',%s,%s,%s,%s,%s,%s,%s,%s,%s,ARRAY[]::text[])
+                   ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status""",
+                (f"txn:{tid}", tid, deal_id, status, status == "Pre-Transaction",
+                 amount, created, paid, "succeeded" if paid else "not_initiated", processor),
+            )
+            counts["transactions"] += 1
+
+        # HubSpot-logged SMS: threaded per transaction via the CRM association.
+        by_txn: dict[str, list] = {}
+        for cid, tid, direction, days_ago, body in HS_COMMUNICATIONS:
+            cur.execute(
+                """INSERT INTO hubspot_communications (hs_communication_id, channel_type,
+                       direction, message, status, transaction_ids, occurred_at, properties)
+                   VALUES (%s,'SMS',%s,%s,'Received',%s,%s,'{}')
+                   ON CONFLICT (hs_communication_id) DO NOTHING""",
+                (cid, direction, body, [tid], NOW - timedelta(days=days_ago)),
+            )
+            by_txn.setdefault(tid, []).append((direction, days_ago, body))
+            counts["hs_comms"] += 1
+
+        for tid, items in by_txn.items():
+            items.sort(key=lambda x: -x[1])
+            rendered = "\n".join(
+                f"[{(NOW - timedelta(days=d)):%Y-%m-%d %H:%M}] "
+                f"{'AGENT' if dr == 'outbound' else 'CUSTOMER'}: {b}"
+                for dr, d, b in items
+            )
+            start = NOW - timedelta(days=items[0][1])
+            thread_id = f"hs-{tid[:12]}-{start:%Y%m%d-%H%M}"
+            cur.execute(
+                """INSERT INTO sms_threads (id, e164, started_at, ended_at, message_count,
+                       full_text, redacted_text, source, hs_transaction_id)
+                   VALUES (%s,NULL,%s,%s,%s,%s,%s,'hubspot',%s)
+                   ON CONFLICT (id) DO UPDATE SET redacted_text = EXCLUDED.redacted_text""",
+                (thread_id, start, NOW - timedelta(days=items[-1][1]), len(items),
+                 rendered, redact(rendered, known_names=names).text, tid),
+            )
+
         for i, (phone, direction, mins_ago, body) in enumerate(SMS):
             cur.execute(
                 """INSERT INTO messages (id, direction, raw_digits, e164, body, status,
@@ -161,12 +239,16 @@ def main(reset: bool) -> None:
     setup_logging()
     if reset:
         with connect() as conn, conn.cursor() as cur:
+            # Derive the table list rather than hand-maintaining one. A literal
+            # list silently goes stale the moment a migration adds a table, which
+            # leaves --reset partially resetting and produces confusing drift.
             cur.execute(
-                """TRUNCATE insights, triage, transaction_communications, transactions,
-                   recurring_issues, automation_opportunities, emergent_clusters,
-                   transcripts, calls, messages, sms_threads, hubspot_deal_contacts,
-                   hubspot_contacts, hubspot_deals, gold_labels, eval_runs,
-                   work_state, webhook_events CASCADE"""
+                """SELECT tablename FROM pg_tables
+                   WHERE schemaname = 'public' AND tablename <> 'schema_migrations'"""
+            )
+            tables = [r["tablename"] for r in cur.fetchall()]
+            cur.execute(
+                f"TRUNCATE {', '.join(f'public.{t}' for t in tables)} CASCADE"
             )
         log.info("cleared existing data")
     log.info("seeded: %s", seed())

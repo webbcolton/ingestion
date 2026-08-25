@@ -23,9 +23,10 @@ create table if not exists insights (
     automation_trigger  text,
     proposed_comms      text,
     -- transaction context, from the CRM
-    transaction_status  text,
+    transaction_status  text,      -- Pre-Transaction | Active | Inactive | Completed
     is_pre_transaction  boolean,
-    duration_days       numeric,
+    duration_days       numeric,    -- buyer_first_paid_date - transaction_created_timestamp
+    payment_processor   text,       -- wire | clerq | cashiers_check | zelle
     amount_bucket       text,                   -- bucketed, not exact, to limit re-identification
     taxonomy_version    text,
     published_at        timestamptz not null default now()

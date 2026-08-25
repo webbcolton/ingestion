@@ -36,6 +36,8 @@ demo: migrate ## Seed fixtures and run every stage with the stub provider (no AP
 pipeline: ## Run the real incremental pipeline (requires credentials)
 	$(PY) -m pipeline.ingest.calls --days 7
 	$(PY) -m pipeline.ingest.hubspot
+	$(PY) -m pipeline.ingest.hubspot_transactions
+	$(PY) -m pipeline.ingest.hubspot_communications
 	$(PY) -m pipeline.ingest.threading
 	$(PY) -m pipeline.transcribe.scribe
 	$(PY) -m pipeline.resolve.transactions
@@ -45,9 +47,15 @@ pipeline: ## Run the real incremental pipeline (requires credentials)
 webhook: ## Run the SMS webhook listener (start this FIRST — SMS history is unrecoverable)
 	$(VENV)/bin/uvicorn pipeline.ingest.webhook:app --host 0.0.0.0 --port 8080
 
+probe-sms: ## Report whether HubSpot can backfill SMS, and how deep (writes nothing)
+	$(PY) -m pipeline.ingest.hubspot_communications --probe
+
 backfill: ## Full historical backfill (Aircall keeps ~6 months of recordings)
 	$(PY) -m pipeline.ingest.calls --days 180
 	$(PY) -m pipeline.ingest.hubspot
+	$(PY) -m pipeline.ingest.hubspot_transactions
+	$(PY) -m pipeline.ingest.hubspot_communications
+	$(PY) -m pipeline.ingest.hubspot_calls
 	$(PY) -m pipeline.transcribe.scribe --limit 10000
 
 calibrate: ## Draw a review sample for hand-labeling

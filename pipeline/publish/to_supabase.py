@@ -50,7 +50,8 @@ SELECT i.id, i.transaction_id, i.occurred_at, i.party, i.surface, i.sub_surface,
        i.themes, i.severity, i.confidence, i.issue_summary, i.transaction_summary,
        i.verbatims, i.automation, i.taxonomy_version,
        t.status AS transaction_status, t.is_pre_transaction,
-       round(t.duration_hours / 24, 1) AS duration_days, t.amount
+       round(t.duration_hours / 24, 1) AS duration_days, t.amount,
+       t.buyer_payment_processor
 FROM insights i
 JOIN transactions t ON t.id = i.transaction_id
 WHERE i.is_substantive
@@ -89,6 +90,8 @@ def build_rows() -> dict[str, list[dict]]:
             "is_pre_transaction": r["is_pre_transaction"],
             "duration_days": float(r["duration_days"]) if r["duration_days"] else None,
             "amount_bucket": _amount_bucket(r["amount"]),
+            # Payment method is a strong analysis dimension and carries no PII.
+            "payment_processor": r["buyer_payment_processor"],
             "taxonomy_version": r["taxonomy_version"],
         })
 

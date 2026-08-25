@@ -44,9 +44,20 @@ cp .env.example .env
 |---|---|
 | `AIRCALL_API_ID` / `AIRCALL_API_TOKEN` | Aircall Dashboard → Integrations → API Keys |
 | `AIRCALL_WEBHOOK_TOKEN` | Any random string; set the same value on the webhook subscription |
-| `HUBSPOT_ACCESS_TOKEN` | HubSpot → Settings → Integrations → Private Apps. Scopes: `crm.objects.deals.read`, `crm.objects.contacts.read`, `crm.objects.calls.read` |
+| `HUBSPOT_ACCESS_TOKEN` | HubSpot → Settings → Integrations → Private Apps. Scopes below |
 | `ELEVENLABS_API_KEY` | ElevenLabs → Profile → API Keys |
 | `MODEL_PROVIDER` | `cursor` while calibrating, `openai` for the backfill |
+
+### HubSpot private app scopes (all read-only)
+
+| Scope | Needed for |
+|---|---|
+| `crm.objects.deals.read` | deals |
+| `crm.objects.contacts.read` | contacts and associations |
+| `crm.objects.calls.read` | the Aircall-id → transaction join |
+| `crm.schemas.deals.read` | property discovery |
+| `crm.objects.custom.read` · `crm.schemas.custom.read` | `p8307521_transactions` |
+| `sales-email-read` | `communications` — the logged SMS bodies |
 
 ## 5. Start the SMS webhook first
 
@@ -80,25 +91,25 @@ curl localhost:8080/health          # then send a test SMS to an Aircall number
 > trial, use a named tunnel (`cloudflared tunnel create aircall-webhook`) so the
 > URL is stable and you are not silently dropping messages after a reboot.
 
-## 6. Confirm the portal property names
+## 6. Probe the SMS backfill
 
-Phase 0 could not finish resolving two HubSpot property names (see
-`docs/PHASE0_FINDINGS.md`). Run this once you have a token:
+This is the one open question that changes scope. Run it before the full backfill:
 
 ```bash
-.venv/bin/python -m pipeline.ingest.hubspot --discover
+.venv/bin/python -m pipeline.ingest.hubspot_communications --probe
 ```
 
-It prints the resolved internal names for the Caramel transaction status and the
-buyer paid date, and if it cannot find them it lists the candidates that exist in
-your portal. Add the correct names to `STATUS_PROPERTY_CANDIDATES` /
-`PAID_DATE_PROPERTY_CANDIDATES` in `pipeline/ingest/hubspot.py`.
+It reports volume, date range, body-population rate, and how many records carry a
+transaction association — without writing anything. Compare the implied monthly
+rate against your known ~25,290/month to tell a full backfill from a partial one.
 
 ## 7. Backfill
 
 ```bash
-.venv/bin/python -m pipeline.ingest.hubspot           # deals + contacts
-.venv/bin/python -m pipeline.ingest.hubspot_calls     # the exact Aircall<->deal link
+.venv/bin/python -m pipeline.ingest.hubspot                 # deals + contacts
+.venv/bin/python -m pipeline.ingest.hubspot_transactions   # the Caramel transaction record
+.venv/bin/python -m pipeline.ingest.hubspot_communications # logged SMS bodies
+.venv/bin/python -m pipeline.ingest.hubspot_calls          # the exact Aircall<->CRM link
 .venv/bin/python -m pipeline.ingest.calls --days 180  # calls + recordings (~6 mo max)
 .venv/bin/python -m pipeline.transcribe.scribe --dry-run   # shows cost before spending
 .venv/bin/python -m pipeline.transcribe.scribe
