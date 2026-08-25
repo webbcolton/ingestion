@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.local
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local data — contains customer PII. Never commit.
+data/recordings/
+data/exports/
+data/*.db
+pipeline/taxonomy/gold/*.jsonl
+!pipeline/taxonomy/gold/.gitkeep
+
+# Web
+web/node_modules/
+web/.next/
+web/.vercel/

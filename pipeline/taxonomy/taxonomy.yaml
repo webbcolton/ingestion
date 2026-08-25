@@ -1,0 +1,216 @@
+# Controlled vocabulary for conversation labeling.
+#
+# This file is the contract between you and the model. Editing it is how you
+# "train" the system: the prompt is built from these definitions, so a sharper
+# description or a better negative example changes model behavior immediately,
+# and `label/evaluate.py` tells you whether the change helped.
+#
+# Bump `version` on every meaningful edit. `insights.taxonomy_version` records
+# which version produced each row, so you can tell a real trend from an artifact
+# of a prompt change.
+
+version: "2026.08.25-1"
+
+# ---------------------------------------------------------------- interaction
+# The most important classification in the system. Everything downstream filters
+# on `is_substantive`, so precision here matters more than anywhere else.
+interaction_classes:
+  - id: generic_outreach
+    substantive: false
+    description: >
+      Introductions, check-ins, scheduling, voicemail tag, "just following up",
+      confirming a callback time. No product friction is described.
+    examples:
+      - "Hi, this is Dana from Caramel, just reaching out to introduce myself."
+      - "Calling to confirm we're still good for 3pm tomorrow."
+
+  - id: simple_question
+    substantive: false
+    description: >
+      A question answered directly in the conversation with no evidence the
+      customer struggled to find the answer. Answered and closed.
+    examples:
+      - "What's the mileage on that truck?"
+      - "Do you take trade-ins?"
+    counter_examples:
+      - "I looked all over the listing and can't find the mileage anywhere."  # -> product_issue
+
+  - id: status_update
+    substantive: false
+    description: >
+      Agent proactively relays state the customer could not see themselves.
+      Not substantive on its own, BUT high volume here is itself a signal —
+      the aggregation layer counts these as automation candidates.
+    examples:
+      - "Just letting you know the title came through this morning."
+
+  - id: product_issue
+    substantive: true
+    description: >
+      The customer hit friction with the product: something failed, confused
+      them, blocked them, or behaved unexpectedly. Includes cases where the
+      agent had to intervene manually to unblock a flow.
+    examples:
+      - "I tried to submit my ID three times and it kept kicking me back out."
+      - "The deposit came out of my account but the order still says unpaid."
+
+  - id: product_opportunity
+    substantive: true
+    description: >
+      No failure occurred, but the conversation reveals an unmet need or a
+      workflow the product could own — something a customer expected to exist.
+    examples:
+      - "Is there any way to see where the car is right now? I keep calling to ask."
+
+# -------------------------------------------------------------------- parties
+parties:
+  - id: buyer
+    description: The purchasing party. Prefer the HubSpot association when present.
+  - id: seller
+    description: The listing/selling private party.
+  - id: dealer
+    description: A dealership rather than a private seller.
+  - id: both
+    description: Conversation covers friction affecting both sides.
+  - id: unclear
+    description: Cannot be determined from the conversation or CRM.
+
+# ------------------------------------------------------------------- surfaces
+# The eBay-vs-Caramel split you asked for. Getting this boundary right is what
+# makes the dashboard actionable, because the two surfaces have different owners.
+surfaces:
+  - id: ebay_flow
+    description: >
+      Friction on the eBay marketplace side — before or around the listing and
+      order, not inside the secure purchase flow.
+    sub_surfaces:
+      - id: view_item
+        description: "The listing page: photos, description, specs, condition, search."
+      - id: order_details
+        description: Order summary/status pages, order history, confirmations.
+      - id: m2m
+        description: Member-to-member messaging between buyer and seller.
+      - id: deposit
+        description: The eBay-side deposit to hold a vehicle.
+      - id: purchase_protection
+        description: Claims, guarantees, refunds, dispute handling.
+
+  - id: caramel_flow
+    description: >
+      Friction inside the Caramel secure purchase flow — the transaction rails
+      after the buyer and seller have agreed.
+    sub_surfaces:
+      - id: identity
+        description: ID verification, KYC, document upload, identity rejection.
+      - id: title
+        description: Title transfer, lienholder payoff, registration, DMV paperwork.
+      - id: payment
+        description: Funding, transfers, holds, refunds, payment failures.
+      - id: financing
+        description: Loan application, lender approval, payoff quotes.
+      - id: shipping
+        description: Transport booking, pickup/delivery scheduling, tracking.
+      - id: docs
+        description: Bill of sale, contracts, e-signature, notarization.
+
+  - id: both
+    description: Friction spans the handoff between eBay and Caramel.
+  - id: neither
+    description: Not about either flow (billing question, wrong number, spam).
+
+# --------------------------------------------------------------------- themes
+# Start deliberately small. Add themes only when `analyze/cluster.py` surfaces a
+# recurring group the existing list cannot express — that keeps the vocabulary
+# meaningful instead of sprawling.
+themes:
+  - id: identity_verification_failure
+    surface: caramel_flow
+    sub_surface: identity
+    description: ID or KYC check fails, loops, or rejects a valid document.
+
+  - id: title_delay
+    surface: caramel_flow
+    sub_surface: title
+    description: Title transfer takes longer than expected or stalls without explanation.
+
+  - id: lienholder_payoff_friction
+    surface: caramel_flow
+    sub_surface: title
+    description: Payoff quote, lienholder contact, or lien release blocks progress.
+
+  - id: payment_status_opacity
+    surface: caramel_flow
+    sub_surface: payment
+    description: Money moved but the customer cannot see or confirm its state.
+
+  - id: payment_failure
+    surface: caramel_flow
+    sub_surface: payment
+    description: A transfer, hold, or refund fails or is rejected.
+
+  - id: shipping_coordination
+    surface: caramel_flow
+    sub_surface: shipping
+    description: Transport scheduling, delays, or missing tracking visibility.
+
+  - id: document_upload_friction
+    surface: caramel_flow
+    sub_surface: docs
+    description: Uploading, signing, or resubmitting paperwork is difficult or fails.
+
+  - id: listing_information_gap
+    surface: ebay_flow
+    sub_surface: view_item
+    description: Listing lacks information the buyer needs, prompting contact.
+
+  - id: order_status_confusion
+    surface: ebay_flow
+    sub_surface: order_details
+    description: Order state is unclear, stale, or contradicts what the customer sees.
+
+  - id: m2m_communication_breakdown
+    surface: ebay_flow
+    sub_surface: m2m
+    description: Buyer and seller cannot reach each other, or messages are missed.
+
+  - id: deposit_confusion
+    surface: ebay_flow
+    sub_surface: deposit
+    description: Deposit terms, refundability, or application to price is unclear.
+
+  - id: purchase_protection_claim
+    surface: ebay_flow
+    sub_surface: purchase_protection
+    description: Guarantee, claim, or dispute process questions and friction.
+
+  - id: handoff_confusion
+    surface: both
+    sub_surface: null
+    description: Customer is lost at the boundary between eBay and Caramel.
+
+# ----------------------------------------------------- automation opportunity
+# Your "what could have been solved without a human" requirement. `none` is a
+# real and common answer; forcing an automation onto every issue produces noise.
+automation_types:
+  - id: proactive_notification
+    description: >
+      A message we could have sent before the customer contacted us. Strongest
+      signal: the customer called only to ask "what's happening with X".
+  - id: self_serve
+    description: An action the customer should be able to take themselves in-product.
+  - id: status_transparency
+    description: State that exists internally but is not exposed in the UI.
+  - id: doc_automation
+    description: Paperwork that could be pre-filled, auto-validated, or e-signed.
+  - id: none
+    description: Genuinely needed a human. Judgment, negotiation, or a one-off.
+
+severities:
+  - id: blocking
+    description: Transaction cannot proceed until resolved.
+  - id: high
+    description: Significant friction, real risk of abandonment.
+  - id: medium
+    description: Annoying, resolved with effort.
+  - id: low
+    description: Minor, resolved easily.
