@@ -6,6 +6,9 @@ across two parties (buyer and seller), and analyzing each contact separately is
 what makes conversation analytics useless for product work.
 
 Resolution order, most to least trustworthy:
+  0. `hubspot_call_link` — the Aircall<->HubSpot integration logged this exact
+     call against a deal, and embedded the Aircall call id in the engagement
+     body. This is an identity mapping, not an inference. Confidence 1.0.
   1. `deal_contact_phone` — the phone belongs to a contact associated with a deal
      whose open window contains the communication. Confidence 0.95.
   2. `time_window` — phone matches a deal contact but the timestamp falls outside
@@ -40,6 +43,43 @@ class Candidate:
     stage: str | None
     is_pre_transaction: bool | None
     amount: object
+
+
+def load_call_links() -> dict[str, tuple[str, str]]:
+    """aircall_call_id -> (deal_id, role). The exact mapping, where it exists.
+
+    Phase 0 found 133,796 HubSpot call engagements carrying the Aircall call id,
+    so for calls this replaces the phone/time-window heuristic entirely and
+    removes the repeat-customer ambiguity it cannot resolve.
+    """
+    rows = fetch_all(
+        """
+        SELECT hc.aircall_call_id, hc.deal_ids[1] AS deal_id,
+               coalesce(dc.role, 'unknown') AS role
+        FROM hubspot_calls hc
+        LEFT JOIN hubspot_deal_contacts dc
+               ON dc.deal_id = hc.deal_ids[1]
+              AND dc.contact_id = hc.contact_ids[1]
+        WHERE hc.aircall_call_id IS NOT NULL
+          AND array_length(hc.deal_ids, 1) > 0
+        """
+    )
+    return {str(r["aircall_call_id"]): (r["deal_id"], r["role"]) for r in rows}
+
+
+def load_deal_facts() -> dict[str, Candidate]:
+    rows = fetch_all(
+        """SELECT id, created_at, closed_at, stage, is_pre_transaction, amount
+           FROM hubspot_deals"""
+    )
+    return {
+        r["id"]: Candidate(
+            deal_id=r["id"], started_at=r["created_at"], completed_at=r["closed_at"],
+            role="unknown", stage=r["stage"],
+            is_pre_transaction=r["is_pre_transaction"], amount=r["amount"],
+        )
+        for r in rows
+    }
 
 
 def load_phone_index() -> dict[str, list[Candidate]]:
@@ -138,7 +178,12 @@ ON CONFLICT (comm_type, comm_id) DO UPDATE SET
 
 def resolve_all() -> dict:
     index = load_phone_index()
-    stats = {"matched": 0, "pseudo": 0, "low_confidence": 0, "unresolved": 0}
+    call_links = load_call_links()
+    deal_facts = load_deal_facts()
+    stats = {
+        "matched": 0, "exact_call_link": 0, "pseudo": 0,
+        "low_confidence": 0, "unresolved": 0,
+    }
 
     comms = fetch_all(
         """
@@ -152,7 +197,18 @@ def resolve_all() -> dict:
 
     with connect() as conn:
         for comm in comms:
-            cand, method, confidence = choose(index.get(comm["e164"], []), comm["occurred_at"])
+            # An exact CRM link for this call beats any phone-based inference.
+            link = call_links.get(comm["comm_id"]) if comm["comm_type"] == "call" else None
+            if link and link[0] in deal_facts:
+                deal_id, role = link
+                cand = deal_facts[deal_id]
+                cand.role = role
+                method, confidence = "hubspot_call_link", 1.0
+                stats["exact_call_link"] += 1
+            else:
+                cand, method, confidence = choose(
+                    index.get(comm["e164"], []), comm["occurred_at"]
+                )
 
             if cand is None:
                 if comm["occurred_at"] is None:
@@ -202,9 +258,9 @@ def main() -> None:
     total = stats["matched"] + stats["pseudo"]
     rate = (stats["matched"] / total * 100) if total else 0
     log.info(
-        "resolved %d communications: %d to deals (%.1f%%), %d pseudo, "
-        "%d low-confidence needing review, %d unresolved",
-        total, stats["matched"], rate, stats["pseudo"],
+        "resolved %d communications: %d to deals (%.1f%%) of which %d via exact "
+        "HubSpot call link, %d pseudo, %d low-confidence needing review, %d unresolved",
+        total, stats["matched"], rate, stats["exact_call_link"], stats["pseudo"],
         stats["low_confidence"], stats["unresolved"],
     )
 

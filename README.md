@@ -12,7 +12,10 @@ useless for product work.
 ## Two things to know before you start
 
 **1. SMS history is unrecoverable.** Aircall exposes no batch or historical
-endpoint for messages — only webhooks, from the moment you subscribe. At ~25,000
+endpoint for messages — only webhooks, from the moment you subscribe. Phase 0
+confirmed HubSpot cannot fill the gap either: there is no `COMMUNICATION` object
+in the portal, and notes contain human commentary rather than message bodies
+(see [`docs/PHASE0_FINDINGS.md`](docs/PHASE0_FINDINGS.md)). At ~25,000
 messages/month that is **~5,900 lost per week** the listener is not running. Start
 it before anything else:
 
@@ -60,7 +63,8 @@ make pipeline      # incremental run
 | Threading | `pipeline.ingest.threading` | Groups messages into conversations (~25k messages → ~3.2k threads) |
 | Transcription | `pipeline.transcribe.scribe` | ElevenLabs Scribe v2, diarized. Skips calls <30s unless voicemail |
 | Redaction | `pipeline.privacy.redact` | Two-layer PII masking with semantic placeholders |
-| Resolution | `pipeline.resolve.transactions` | Phone → HubSpot contact → deal, with confidence scoring |
+| HubSpot calls | `pipeline.ingest.hubspot_calls` | Exact Aircall-call-id → deal mapping from the integration's engagements |
+| Resolution | `pipeline.resolve.transactions` | Exact CRM call link first, then phone → contact → deal with confidence scoring |
 | Labeling | `pipeline.label.run` | Two-pass: cheap triage on everything, deep analysis on what carries signal |
 | Aggregation | `pipeline.analyze.aggregate` | Recurring issues with trend; ranked automation opportunities |
 | Publish | `pipeline.publish.to_supabase` | Redacted-only push for the hosted dashboard |
@@ -129,6 +133,11 @@ items/month. **Calibrate on `cursor`, switch to `openai` for the backfill.**
 
 Threading SMS before triage is what keeps this bounded — triaging 25,290 raw
 messages would cost ~$233/month instead of ~$30.
+
+## Running locally
+
+See [`docs/LOCAL_SETUP.md`](docs/LOCAL_SETUP.md) — clone, `make venv db-up migrate`,
+then `make demo` to verify the whole pipeline before adding any credentials.
 
 ## Dashboard
 

@@ -22,7 +22,6 @@ from pipeline.config import settings
 from pipeline.db import connect
 from pipeline.util import log, setup_logging, to_e164
 
-# Adjust after Phase 0 discovery confirms the exact property names in the portal.
 DEAL_PROPERTIES = [
     "dealname", "dealstage", "pipeline", "amount", "createdate", "closedate",
     "hubspot_owner_id", "transaction_type", "latest_transaction", "dealerstatus",
@@ -33,9 +32,35 @@ CONTACT_PROPERTIES = [
     "firstname", "lastname", "email", "phone", "mobilephone", "hs_object_id",
 ]
 
-# Values of `transaction_type` that indicate the deal began as a pre-transaction.
-# Phase 0 replaces this with the real vocabulary from the portal.
-PRE_TRANSACTION_HINTS = {"pre-transaction", "pre_transaction", "pretransaction", "pre"}
+# --------------------------------------------------------------------------
+# Portal-specific mappings.
+#
+# Phase 0 established two things that are easy to get wrong:
+#
+#   * `transaction_type` is NOT the pre-transaction flag. Its real vocabulary is
+#     the product tier — full (2,543), lite (1,839), c2c oppt (116), plus 27,181
+#     "Unassigned" and a tail of junk hash values. Using it as a pre-transaction
+#     signal would have been silently wrong on every row.
+#   * The transaction lifecycle lives in "Transaction Status - Caramel"
+#     (pre-transaction / active / inactive), and completion is marked by the
+#     BUYER PAID DATE being set — not by `closedate`, which is a sales-pipeline
+#     field and moves for unrelated reasons.
+#
+# Internal property names are resolved at runtime from these candidates, because
+# a label like "Transaction Status - Caramel" can be stored under several
+# different internal names. `--discover` prints what actually exists.
+# --------------------------------------------------------------------------
+STATUS_PROPERTY_CANDIDATES = [
+    "transaction_status___caramel", "transaction_status_caramel",
+    "caramel_transaction_status", "transaction_status",
+]
+PAID_DATE_PROPERTY_CANDIDATES = [
+    "buyer_paid_date", "date_buyer_paid", "buyer_payment_date",
+    "paid_date", "buyer_paid_timestamp",
+]
+
+PRE_TRANSACTION_VALUES = {"pre-transaction", "pre transaction", "pretransaction",
+                          "pre_transaction"}
 
 
 class HubSpotClient:
@@ -83,11 +108,33 @@ class HubSpotClient:
                 return
 
 
-def _is_pre_transaction(props: dict) -> bool | None:
-    value = (props.get("transaction_type") or "").strip().lower()
+def _resolve(candidates: list[str], available: set[str]) -> str | None:
+    """Pick the first candidate property that actually exists in the portal."""
+    return next((c for c in candidates if c in available), None)
+
+
+def _is_pre_transaction(props: dict, status_prop: str | None) -> bool | None:
+    """Pre-transaction comes from the Caramel transaction status, not the
+    product tier. Returns None when the status is absent, so 'unknown' stays
+    distinguishable from 'not a pre-transaction'."""
+    if not status_prop:
+        return None
+    value = (props.get(status_prop) or "").strip().lower()
     if not value:
         return None
-    return any(hint in value for hint in PRE_TRANSACTION_HINTS)
+    return value in PRE_TRANSACTION_VALUES
+
+
+def _completed_at(props: dict, paid_prop: str | None):
+    """A transaction is complete when the buyer paid date is known.
+
+    `closedate` is deliberately not used: it is a sales-pipeline field that moves
+    for reasons unrelated to whether the buyer actually paid, so deriving
+    duration from it would report confidently wrong numbers.
+    """
+    if paid_prop and props.get(paid_prop):
+        return props[paid_prop]
+    return None
 
 
 UPSERT_DEAL = """
@@ -119,18 +166,54 @@ def _num(v):
         return None
 
 
+def discover_properties(hs: HubSpotClient) -> tuple[str | None, str | None, set[str]]:
+    """Find the real internal names for the status and buyer-paid-date fields."""
+    payload = hs._request("GET", "/crm/v3/properties/deals")
+    available = {p["name"] for p in payload.get("results", [])}
+    status_prop = _resolve(STATUS_PROPERTY_CANDIDATES, available)
+    paid_prop = _resolve(PAID_DATE_PROPERTY_CANDIDATES, available)
+
+    if not status_prop:
+        matches = sorted(
+            p["name"] for p in payload.get("results", [])
+            if "status" in p["name"].lower() or "caramel" in (p.get("label") or "").lower()
+        )
+        log.warning(
+            "could not resolve the Caramel transaction-status property. "
+            "Candidates in this portal: %s", matches[:20],
+        )
+    if not paid_prop:
+        matches = sorted(
+            p["name"] for p in payload.get("results", [])
+            if "paid" in p["name"].lower() or "paid" in (p.get("label") or "").lower()
+        )
+        log.warning(
+            "could not resolve the buyer-paid-date property. "
+            "Candidates in this portal: %s", matches[:20],
+        )
+    return status_prop, paid_prop, available
+
+
 @click.command()
 @click.option("--probe-sms", is_flag=True, help="Phase 0: check whether HubSpot holds SMS bodies.")
-def main(probe_sms: bool) -> None:
+@click.option("--discover", is_flag=True, help="Resolve portal property names and exit.")
+def main(probe_sms: bool, discover: bool) -> None:
     setup_logging()
     with HubSpotClient() as hs:
         if probe_sms:
             probe(hs)
             return
 
+        status_prop, paid_prop, _ = discover_properties(hs)
+        log.info("resolved status property: %s", status_prop or "NOT FOUND")
+        log.info("resolved buyer-paid-date property: %s", paid_prop or "NOT FOUND")
+        if discover:
+            return
+
+        properties = DEAL_PROPERTIES + [p for p in (status_prop, paid_prop) if p]
         deals = contacts = links = 0
         with connect() as conn:
-            for d in hs.iter_objects("deals", DEAL_PROPERTIES, ["contacts"]):
+            for d in hs.iter_objects("deals", properties, ["contacts"]):
                 p = d.get("properties", {})
                 with conn.cursor() as cur:
                     cur.execute(
@@ -141,10 +224,11 @@ def main(probe_sms: bool) -> None:
                             "stage": p.get("dealstage"),
                             "amount": _num(p.get("amount")),
                             "created_at": p.get("createdate"),
-                            "closed_at": p.get("closedate"),
+                            # Completion is the buyer paid date, not closedate.
+                            "closed_at": _completed_at(p, paid_prop),
                             "owner_id": p.get("hubspot_owner_id"),
                             "transaction_type": p.get("transaction_type"),
-                            "is_pre_transaction": _is_pre_transaction(p),
+                            "is_pre_transaction": _is_pre_transaction(p, status_prop),
                             "properties": json.dumps(p),
                         },
                     )
