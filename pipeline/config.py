@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_model: str = "gpt-5.6-sol"
     cursor_binary: str = "cursor-agent"
-    cursor_model: str = "gpt-5.6-sol"
+    cursor_model: str = "gpt-5.6-sol-high"
     label_concurrency: int = 4
 
     # ---- publish target (redacted only) ----

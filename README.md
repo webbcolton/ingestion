@@ -58,6 +58,7 @@ Copy `.env.example` to `.env` and fill in credentials, then:
 ```bash
 make backfill      # historical calls + recordings + transcription
 make pipeline      # incremental run
+make publish       # push the redacted result after installing the Supabase schema
 ```
 
 ## Pipeline stages

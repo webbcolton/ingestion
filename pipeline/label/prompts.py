@@ -90,7 +90,7 @@ def deep_system_prompt() -> str:
 You are a product analyst for an online vehicle marketplace. eBay Motors hosts \
 the listing and order experience; Caramel runs the secure purchase flow. You are \
 given EVERY communication for a single transaction — calls and texts, both \
-parties, in chronological order — plus what the CRM knows about the deal.
+parties, in chronological order — plus what the CRM knows about the transaction.
 
 Analyze the transaction as a whole. Individual calls are fragments; the story is \
 the sequence.
@@ -125,7 +125,7 @@ trigger condition and draft the actual message. If a human was genuinely needed,
 type "none" — that is a real answer and forcing an automation onto every issue creates \
 noise that buries the true opportunities.
 
-4. SEPARATE THE TWO SUMMARIES. `transaction_summary` is what happened in the deal \
+4. SEPARATE THE TWO SUMMARIES. `transaction_summary` is what happened in the transaction \
 overall. `issue_summary` is the specific friction. If there is no friction, say so \
 plainly rather than manufacturing one.
 

@@ -26,7 +26,7 @@ import click
 
 from pipeline.db import connect
 from pipeline.ingest.hubspot import HubSpotClient
-from pipeline.util import log, setup_logging
+from pipeline.util import blank_to_none, log, setup_logging
 
 TRANSACTION_OBJECT = "p8307521_transactions"
 
@@ -47,7 +47,7 @@ _WS = re.compile(r"[ \t]+")
 # The integration prefixes the body with a header line, e.g.
 #   "SMS Received from Charles Atherton on Gavan Bruderer"
 _HEADER = re.compile(
-    r"^\s*SMS\s+(Received|Sent)\s+from\s+(.+?)\s+on\s+(.+?)\s*$",
+    r"^\s*(?:SMS|MMS)\s+(Received|Sent)\s+from\s+(.+?)\s+(?:on|to)\s+(.+?)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _MESSAGE = re.compile(r"Message:\s*(.*?)(?:\n\s*Status:|\Z)", re.IGNORECASE | re.DOTALL)
@@ -97,16 +97,18 @@ def parse_communication(body_html: str | None) -> dict:
         out["counterparty"] = party_a if received else party_b
         out["agent"] = party_b if received else party_a
 
-    m = _MESSAGE.search(text)
-    if m:
-        out["message"] = m.group(1).strip()
+    message = _MESSAGE.search(text)
+    status = _STATUS.search(text)
+    if message:
+        out["message"] = message.group(1).strip()
     else:
         # No "Message:" label — treat everything after the header as the body.
-        out["message"] = text[header.end():].strip() if header else text
+        start = header.end() if header else 0
+        end = status.start() if status and status.start() >= start else len(text)
+        out["message"] = text[start:end].strip()
 
-    m = _STATUS.search(text)
-    if m:
-        out["status"] = m.group(1).strip()
+    if status:
+        out["status"] = status.group(1).strip()
 
     return out
 
@@ -126,7 +128,8 @@ ON CONFLICT (hs_communication_id) DO UPDATE SET
     body_text = EXCLUDED.body_text, message = EXCLUDED.message,
     status = EXCLUDED.status, counterparty_name = EXCLUDED.counterparty_name,
     agent_name = EXCLUDED.agent_name, transaction_ids = EXCLUDED.transaction_ids,
-    contact_ids = EXCLUDED.contact_ids, properties = EXCLUDED.properties,
+    contact_ids = EXCLUDED.contact_ids, occurred_at = EXCLUDED.occurred_at,
+    properties = EXCLUDED.properties,
     synced_at = now()
 """
 
@@ -140,6 +143,24 @@ def _iter(hs: HubSpotClient):
 
 def _assoc(obj: dict, key: str) -> list[str]:
     return [a["id"] for a in ((obj.get("associations") or {}).get(key) or {}).get("results", [])]
+
+
+def _strip_nul(value):
+    """Remove NUL characters, which Postgres cannot store in text or jsonb.
+
+    A handful of HubSpot message bodies carry a literal \\u0000 -- truncated
+    prefill text is the usual source. Postgres rejects the whole INSERT when
+    one appears, so a single bad record would otherwise abort the entire sync.
+    Scrubbing the property dict before anything derives from it covers both
+    the jsonb column and every text column parsed out of the body.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {k: _strip_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_nul(v) for v in value]
+    return value
 
 
 @click.command()
@@ -157,7 +178,7 @@ def main(probe: bool, limit: int) -> None:
     with HubSpotClient() as hs, connect() as conn:
         for obj in _iter(hs):
             seen += 1
-            props = obj.get("properties", {})
+            props = _strip_nul(obj.get("properties", {}))
             parsed = parse_communication(props.get("hs_communication_body"))
             txn_ids = _assoc(obj, TRANSACTION_OBJECT)
             contact_ids = _assoc(obj, "contacts")
@@ -180,7 +201,8 @@ def main(probe: bool, limit: int) -> None:
                     "logged_from": props.get("hs_communication_logged_from"),
                     "transaction_ids": txn_ids,
                     "contact_ids": contact_ids,
-                    "occurred_at": props.get("hs_timestamp") or props.get("hs_createdate"),
+                    "occurred_at": blank_to_none(props.get("hs_timestamp"))
+                                   or blank_to_none(props.get("hs_createdate")),
                     "properties": json.dumps(props),
                 })
             if limit and seen >= limit:
@@ -202,8 +224,6 @@ def run_probe(sample: int) -> None:
     logged_from: Counter = Counter()
     seen = with_body = with_txn = with_contact = 0
     earliest = latest = None
-    examples: list[str] = []
-
     with HubSpotClient() as hs:
         for obj in _iter(hs):
             seen += 1
@@ -215,8 +235,6 @@ def run_probe(sample: int) -> None:
             parsed = parse_communication(props.get("hs_communication_body"))
             if parsed.get("message"):
                 with_body += 1
-                if len(examples) < 3 and channel == "SMS":
-                    examples.append(parsed["message"][:160])
             directions[parsed.get("direction") or "unknown"] += 1
 
             if _assoc(obj, TRANSACTION_OBJECT):
@@ -247,8 +265,6 @@ def run_probe(sample: int) -> None:
     log.info("  message body found : %d (%.0f%%)", with_body, with_body / seen * 100)
     log.info("  linked to txn      : %d (%.0f%%)", with_txn, with_txn / seen * 100)
     log.info("  linked to contact  : %d (%.0f%%)", with_contact, with_contact / seen * 100)
-    for ex in examples:
-        log.info("  example SMS        : %r", ex)
 
     sms = channels.get("SMS", 0)
     log.info("")

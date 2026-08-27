@@ -8,7 +8,7 @@ call engagements whose `hs_call_body` embeds the Aircall call id:
 That is far better than the phone + time-window heuristic in `resolve/`. It gives
 an exact mapping from an Aircall call to the CRM record it was logged against,
 which removes the ambiguity of a repeat customer whose number matches several
-deals.
+transactions.
 
 What these engagements do NOT contain (also confirmed in Phase 0): recording
 URLs, transcripts, or message bodies. The body is a metadata stub. Audio still
@@ -23,10 +23,8 @@ import click
 
 from pipeline.db import connect
 from pipeline.ingest.hubspot import HubSpotClient
-from pipeline.util import log, setup_logging, to_e164
+from pipeline.util import blank_to_none, log, setup_logging, to_e164
 
-# Matches the Aircall integration's markup, and degrades to a looser pattern for
-# any variation in how the integration formats the block.
 CALL_ID_PATTERNS = [
     re.compile(r'id="aircall-call-id".*?Call ID:</strong>\s*(\d+)', re.DOTALL),
     re.compile(r"Call ID:\s*</strong>\s*(\d+)"),
@@ -41,6 +39,8 @@ CALL_PROPERTIES = [
     "hs_call_to_number", "hs_call_recording_url", "hs_call_has_transcript",
     "hs_timestamp", "hs_createdate",
 ]
+
+TRANSACTION_OBJECT = "p8307521_transactions"
 
 
 def parse_aircall_id(body: str | None) -> int | None:
@@ -73,7 +73,10 @@ def main(limit: int) -> None:
     seen = linked = no_id = 0
 
     with HubSpotClient() as hs, connect() as conn:
-        for obj in hs.iter_objects("calls", CALL_PROPERTIES, ["deals", "contacts"]):
+        for obj in hs.iter_objects(
+            "calls", CALL_PROPERTIES,
+            [TRANSACTION_OBJECT, "contacts"],
+        ):
             seen += 1
             props = obj.get("properties", {})
             aircall_id = parse_aircall_id(props.get("hs_call_body"))
@@ -82,19 +85,22 @@ def main(limit: int) -> None:
                 continue
 
             assoc = obj.get("associations") or {}
-            deal_ids = [d["id"] for d in (assoc.get("deals") or {}).get("results", [])]
+            transaction_ids = [
+                t["id"] for t in
+                (assoc.get(TRANSACTION_OBJECT) or {}).get("results", [])
+            ]
             contact_ids = [c["id"] for c in (assoc.get("contacts") or {}).get("results", [])]
             extra = parse_body(props.get("hs_call_body"))
 
             with conn.cursor() as cur:
                 cur.execute(
-                    """INSERT INTO hubspot_calls (hs_call_id, aircall_call_id, deal_ids,
-                           contact_ids, disposition, recording_url, has_transcript,
-                           occurred_at, properties)
+                    """INSERT INTO hubspot_calls (hs_call_id, aircall_call_id,
+                           transaction_ids, contact_ids, disposition, recording_url,
+                           has_transcript, occurred_at, properties)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT (hs_call_id) DO UPDATE SET
                            aircall_call_id = EXCLUDED.aircall_call_id,
-                           deal_ids = EXCLUDED.deal_ids,
+                           transaction_ids = EXCLUDED.transaction_ids,
                            contact_ids = EXCLUDED.contact_ids,
                            disposition = EXCLUDED.disposition,
                            recording_url = EXCLUDED.recording_url,
@@ -102,22 +108,23 @@ def main(limit: int) -> None:
                            properties = EXCLUDED.properties,
                            synced_at = now()""",
                     (
-                        obj["id"], aircall_id, deal_ids, contact_ids,
+                        obj["id"], aircall_id, transaction_ids, contact_ids,
                         props.get("hs_call_disposition"),
                         props.get("hs_call_recording_url"),
                         props.get("hs_call_has_transcript") == "true",
-                        props.get("hs_timestamp") or props.get("hs_createdate"),
+                        blank_to_none(props.get("hs_timestamp"))
+                        or blank_to_none(props.get("hs_createdate")),
                         json.dumps({**props, **extra}),
                     ),
                 )
-            if deal_ids:
+            if transaction_ids:
                 linked += 1
 
             if limit and seen >= limit:
                 break
 
     log.info(
-        "synced %d HubSpot call engagements: %d carry a deal association, "
+        "synced %d HubSpot call engagements: %d carry a transaction association, "
         "%d had no parseable Aircall id",
         seen, linked, no_id,
     )

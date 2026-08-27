@@ -51,6 +51,24 @@ def from_unix(ts: int | float | None) -> datetime | None:
     return datetime.fromtimestamp(float(ts), tz=UTC)
 
 
+def blank_to_none(v):
+    """Normalise a HubSpot property value so Postgres will accept it.
+
+    HubSpot returns "" for an unset property rather than omitting the key.
+    Postgres rejects "" for any typed column -- timestamptz, numeric, bigint --
+    and because the ingest loops have no per-record error handling, one such
+    record aborts an entire sync.
+
+    Note that the common `a or b` fallback does not protect against this: it
+    correctly falls through when the first value is blank, but evaluates to ""
+    when both are, so wrap the whole expression rather than trusting the `or`.
+    """
+    if v is None:
+        return None
+    v = str(v).strip()
+    return v or None
+
+
 def windows(start: datetime, end: datetime, days: int = 7):
     """Yield [from, to) chunks. The backfill checkpoints per window so an
     interrupted run resumes at window granularity instead of starting over."""

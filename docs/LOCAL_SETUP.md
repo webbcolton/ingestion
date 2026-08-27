@@ -23,12 +23,21 @@ make db-up         # starts Postgres in Docker
 make migrate       # applies the schema
 ```
 
+> **"Cache entry deserialization failed" during `make venv`?** Harmless. The step
+> upgrades pip inside the venv, and the newer pip cannot read cache entries written
+> by your older system pip, so it re-downloads instead. The install still completes
+> and the warnings stop on the next run. To silence it now:
+> `.venv/bin/pip cache purge`.
+
 ## 3. Confirm it works before touching credentials
 
 ```bash
 make demo          # seeds fixtures, runs every stage, prints real output
 make test          # 28 tests
 ```
+
+Run these in order — `make test` needs a seeded database, and 10 of the 42 tests
+skip with a clear message if you run it before `make demo`.
 
 `make demo` uses the stub model provider — no API keys, no network, no spend. If
 this prints insights, the whole pipeline is wired correctly and anything that
@@ -44,20 +53,34 @@ cp .env.example .env
 |---|---|
 | `AIRCALL_API_ID` / `AIRCALL_API_TOKEN` | Aircall Dashboard → Integrations → API Keys |
 | `AIRCALL_WEBHOOK_TOKEN` | Any random string; set the same value on the webhook subscription |
-| `HUBSPOT_ACCESS_TOKEN` | HubSpot → Settings → Integrations → Private Apps. Scopes below |
+| `HUBSPOT_ACCESS_TOKEN` | HubSpot → Settings → Integrations → **Service Keys**. Scopes below |
 | `ELEVENLABS_API_KEY` | ElevenLabs → Profile → API Keys |
 | `MODEL_PROVIDER` | `cursor` while calibrating, `openai` for the backfill |
 
-### HubSpot private app scopes (all read-only)
+### HubSpot credential and scopes (all read-only)
+
+Create a **Service Key** (Settings → Integrations → Service Keys). HubSpot
+recommends these over private apps for system-to-system integrations. A legacy
+private app token works identically if your portal doesn't offer service keys —
+both are sent as `Authorization: Bearer <token>`, so no code changes either way.
 
 | Scope | Needed for |
 |---|---|
-| `crm.objects.deals.read` | deals |
-| `crm.objects.contacts.read` | contacts and associations |
-| `crm.objects.calls.read` | the Aircall-id → transaction join |
-| `crm.schemas.deals.read` | property discovery |
+| `crm.objects.contacts.read` | Contacts, associations, **and call engagements** |
+| `crm.objects.deals.read` | Deals |
+| `crm.schemas.deals.read` | Property discovery |
 | `crm.objects.custom.read` · `crm.schemas.custom.read` | `p8307521_transactions` |
 | `sales-email-read` | `communications` — the logged SMS bodies |
+
+> **There is no `crm.objects.calls.read` in most portals.** That is expected, not a
+> misconfiguration — call engagements are gated by `crm.objects.contacts.read`.
+>
+> **If a scope you expect is missing from the picker:** a service key can only be
+> granted scopes the creating user already has. Check your own permissions before
+> assuming the portal lacks the scope.
+>
+> **Service keys don't support webhook subscriptions.** That does not affect this
+> project — the SMS listener receives *Aircall* webhooks, not HubSpot ones.
 
 ## 5. Start the SMS webhook first
 
@@ -102,6 +125,31 @@ This is the one open question that changes scope. Run it before the full backfil
 It reports volume, date range, body-population rate, and how many records carry a
 transaction association — without writing anything. Compare the implied monthly
 rate against your known ~25,290/month to tell a full backfill from a partial one.
+
+### Review missing SMS associations
+
+After syncing transactions and communications, generate a review-first report:
+
+```bash
+make association-report
+```
+
+This refreshes only the required contacts, matches authoritative buyer/seller
+phones, and writes both `data/exports/sms_association_review.csv` (for Numbers
+or Excel) and a machine-readable `.jsonl` copy. It does not change HubSpot. It
+proposes a match only when exactly one transaction window fits; overlapping
+and nearest-date candidates remain ambiguous or unresolved.
+
+Applying associations is intentionally separate. Set `review_decision` to
+`approve` on reviewed rows (and select `approved_transaction_id` for an
+ambiguous row), then run:
+
+```bash
+.venv/bin/python -m hubspot_workflows.backfill_sms_associations apply \
+  data/exports/sms_association_review.csv
+```
+
+Only explicitly approved rows are written.
 
 ## 7. Backfill
 

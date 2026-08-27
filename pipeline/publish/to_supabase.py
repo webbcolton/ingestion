@@ -19,12 +19,14 @@ import httpx
 from pipeline.config import settings
 from pipeline.db import fetch_all
 from pipeline.privacy.redact import assert_no_pii
+from pipeline.taxonomy.loader import load_taxonomy
 from pipeline.util import log, setup_logging
 
 # Free-text fields that are scanned for leaked PII before publishing.
 TEXT_FIELDS = (
     "issue_summary", "transaction_summary", "automation_description",
     "automation_trigger", "proposed_comms", "title", "problem_statement",
+    "label", "description",
 )
 
 
@@ -43,6 +45,27 @@ def _amount_bucket(amount) -> str | None:
         if a < ceiling:
             return label
     return "100k+"
+
+
+def _rounded_aggregate_value(value, known_transactions: int, minimum_group: int = 3):
+    """Publish useful issue exposure without revealing a sparse exact price."""
+    if value is None or known_transactions < minimum_group:
+        return None
+    return round(float(value) / 10000) * 10000
+
+
+def build_theme_rows() -> list[dict]:
+    """Project the controlled taxonomy into the dashboard's reference table."""
+    return [
+        {
+            "id": theme["id"],
+            "label": theme.get("label") or theme["id"].replace("_", " ").title(),
+            "description": theme.get("description"),
+            "surface": theme.get("surface"),
+            "sub_surface": theme.get("sub_surface"),
+        }
+        for theme in load_taxonomy().raw["themes"]
+    ]
 
 
 INSIGHTS = """
@@ -104,6 +127,13 @@ def build_rows() -> dict[str, list[dict]]:
             "occurrences": r["occurrences"], "prev_occurrences": r["prev_occurrences"],
             "trend": float(r["trend"]) if r["trend"] is not None else None,
             "avg_severity": float(r["avg_severity"]) if r["avg_severity"] else None,
+            "affected_transactions": r["affected_transactions"],
+            "confirmed_transactions": r["confirmed_transactions"],
+            "amount_known_transactions": r["amount_known_transactions"],
+            "affected_vehicle_value_rounded": _rounded_aggregate_value(
+                r["affected_vehicle_value"],
+                r["amount_known_transactions"],
+            ),
             "example_refs": [_ref(t) for t in (r["example_transaction_ids"] or [])],
         }
         for r in fetch_all("SELECT * FROM recurring_issues")
@@ -132,6 +162,7 @@ def build_rows() -> dict[str, list[dict]]:
         "insights": insights,
         "recurring_issues": recurring,
         "automation_opportunities": opportunities,
+        "themes": build_theme_rows(),
     }
 
     # Final gate. Scans what is actually about to be sent, not what we intended.

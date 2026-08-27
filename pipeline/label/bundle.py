@@ -27,9 +27,9 @@ ORDER BY tc.occurred_at
 CRM_SQL = """
 SELECT t.id, t.source, t.status, t.is_pre_transaction, t.amount,
        t.started_at, t.completed_at, t.duration_hours,
-       d.stage, d.transaction_type, d.properties -> 'dealname' AS deal_name
+       ht.transaction_status, ht.buyer_payment_processor, ht.buyer_payment_status
 FROM transactions t
-LEFT JOIN hubspot_deals d ON d.id = t.deal_id
+LEFT JOIN hubspot_transactions ht ON ht.id = t.hs_transaction_id
 WHERE t.id = %s
 """
 
@@ -77,7 +77,7 @@ def build_bundle(transaction_id: str, include_non_substantive: bool = True) -> d
         "comm_count": len(comms),
         "sources": [f"{c['comm_type']}:{c['comm_id']}" for c in comms],
         # The date a date-filter should match is when the customer actually
-        # raised the issue, not when the deal was created.
+        # raised the issue, not when the transaction was created.
         "first_comm_at": min(occurred) if occurred else None,
         "last_comm_at": max(occurred) if occurred else None,
     }

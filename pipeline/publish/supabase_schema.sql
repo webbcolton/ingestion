@@ -42,13 +42,25 @@ create table if not exists recurring_issues (
     period_end    date not null,
     surface       text,
     party         text,
-    occurrences   integer not null,
+    occurrences   integer not null, -- retained for compatibility; equals affected_transactions
+    affected_transactions integer not null,
+    confirmed_transactions integer not null,
+    amount_known_transactions integer not null,
+    affected_vehicle_value_rounded numeric, -- nearest $10k; null for groups under 3
     prev_occurrences integer,
     trend         numeric,
     avg_severity  numeric,
     example_refs  text[],
     published_at  timestamptz not null default now()
 );
+alter table recurring_issues
+    add column if not exists affected_transactions integer not null default 0;
+alter table recurring_issues
+    add column if not exists confirmed_transactions integer not null default 0;
+alter table recurring_issues
+    add column if not exists amount_known_transactions integer not null default 0;
+alter table recurring_issues
+    add column if not exists affected_vehicle_value_rounded numeric;
 
 create table if not exists automation_opportunities (
     id                uuid primary key,

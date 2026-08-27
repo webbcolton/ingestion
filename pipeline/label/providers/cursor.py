@@ -32,13 +32,25 @@ class CursorProvider(ModelProvider):
         # cursor-agent takes a single prompt, so system and user are concatenated
         # with a clear boundary.
         prompt = f"{system}\n\n{'=' * 60}\n\n{user}"
-        cmd = [self.binary, "-p", "--output-format", "json"]
+        # Headless runs cannot answer the interactive workspace-trust prompt.
+        # Ask mode also keeps labeling read-only: it needs model inference, not
+        # the coding agent's shell and file-editing tools.
+        cmd = [
+            self.binary,
+            "-p",
+            "--trust",
+            "--mode",
+            "ask",
+            "--output-format",
+            "json",
+        ]
         if self.model:
             cmd += ["--model", self.model]
+        cmd.append(prompt)
 
         try:
             proc = subprocess.run(
-                cmd, input=prompt, capture_output=True, text=True,
+                cmd, capture_output=True, text=True,
                 timeout=self.timeout, check=False,
             )
         except FileNotFoundError as exc:

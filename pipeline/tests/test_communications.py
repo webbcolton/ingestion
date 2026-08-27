@@ -24,10 +24,17 @@ RELAYED = (
 )
 
 SENT = (
-    "<div><strong>SMS Sent</strong> from <strong>Gavan Bruderer</strong> on "
+    "<div><strong>SMS Sent</strong> from <strong>Gavan Bruderer</strong> to "
     "<strong>Charles Atherton</strong></div><br>"
     "<div><strong>Message:</strong> Setting that call up now.</div><br>"
     "<div><strong>Status:</strong> Sent</div>"
+)
+
+MMS_WITHOUT_MESSAGE_LABEL = (
+    "<div><strong>MMS Received</strong> from <strong>Charles Atherton</strong> on "
+    "<strong>Gavan Bruderer</strong></div><br>"
+    "<div>Photo of the signed paperwork attached.</div><br>"
+    "<div><strong>Status:</strong> Received</div>"
 )
 
 
@@ -47,6 +54,15 @@ def test_outbound_flips_counterparty_and_agent():
     assert out["counterparty"] == "Charles Atherton"
     assert out["agent"] == "Gavan Bruderer"
     assert out["message"] == "Setting that call up now."
+
+
+def test_mms_without_message_label_is_parsed_cleanly():
+    out = parse_communication(MMS_WITHOUT_MESSAGE_LABEL)
+    assert out["direction"] == "inbound"
+    assert out["counterparty"] == "Charles Atherton"
+    assert out["agent"] == "Gavan Bruderer"
+    assert out["message"] == "Photo of the signed paperwork attached."
+    assert out["status"] == "Received"
 
 
 def test_html_entities_decoded():

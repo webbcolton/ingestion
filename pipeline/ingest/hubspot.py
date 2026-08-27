@@ -1,18 +1,18 @@
-"""HubSpot sync: deals, contacts, and deal<->contact associations.
+"""HubSpot sync: contacts and SMS probe.
 
-HubSpot supplies the facts the model should never guess:
-  * transaction status (paid / cancelled / open)
-  * whether it began as a pre-transaction
-  * how long it took to complete
-  * which phone belongs to the buyer vs the seller
+HubSpot supplies the contact roster (phones, names) used by the transaction
+resolver to link calls and texts to Caramel transactions. Transaction data
+itself comes from `hubspot_transactions.py` which syncs the real
+`p8307521_transactions` custom object.
 
-It is also the candidate backfill source for SMS bodies, since Aircall has no
-historical message API. `probe_sms()` answers that question against the real
-portal rather than assuming either way.
+The SMS probe answers whether HubSpot holds Aircall SMS bodies (it does,
+as COMMUNICATION objects), which makes HubSpot a backfill source for
+message history.
 """
 from __future__ import annotations
 
 import json
+from collections import Counter
 
 import click
 import httpx
@@ -22,45 +22,9 @@ from pipeline.config import settings
 from pipeline.db import connect
 from pipeline.util import log, setup_logging, to_e164
 
-DEAL_PROPERTIES = [
-    "dealname", "dealstage", "pipeline", "amount", "createdate", "closedate",
-    "hubspot_owner_id", "transaction_type", "latest_transaction", "dealerstatus",
-    "buyer_firstname", "seller_firstname", "hs_is_closed", "hs_is_closed_won",
-    "hs_lastmodifieddate",
-]
 CONTACT_PROPERTIES = [
     "firstname", "lastname", "email", "phone", "mobilephone", "hs_object_id",
 ]
-
-# --------------------------------------------------------------------------
-# Portal-specific mappings.
-#
-# Phase 0 established two things that are easy to get wrong:
-#
-#   * `transaction_type` is NOT the pre-transaction flag. Its real vocabulary is
-#     the product tier — full (2,543), lite (1,839), c2c oppt (116), plus 27,181
-#     "Unassigned" and a tail of junk hash values. Using it as a pre-transaction
-#     signal would have been silently wrong on every row.
-#   * The transaction lifecycle lives in "Transaction Status - Caramel"
-#     (pre-transaction / active / inactive), and completion is marked by the
-#     BUYER PAID DATE being set — not by `closedate`, which is a sales-pipeline
-#     field and moves for unrelated reasons.
-#
-# Internal property names are resolved at runtime from these candidates, because
-# a label like "Transaction Status - Caramel" can be stored under several
-# different internal names. `--discover` prints what actually exists.
-# --------------------------------------------------------------------------
-STATUS_PROPERTY_CANDIDATES = [
-    "transaction_status___caramel", "transaction_status_caramel",
-    "caramel_transaction_status", "transaction_status",
-]
-PAID_DATE_PROPERTY_CANDIDATES = [
-    "buyer_paid_date", "date_buyer_paid", "buyer_payment_date",
-    "paid_date", "buyer_paid_timestamp",
-]
-
-PRE_TRANSACTION_VALUES = {"pre-transaction", "pre transaction", "pretransaction",
-                          "pre_transaction"}
 
 
 class HubSpotClient:
@@ -108,47 +72,6 @@ class HubSpotClient:
                 return
 
 
-def _resolve(candidates: list[str], available: set[str]) -> str | None:
-    """Pick the first candidate property that actually exists in the portal."""
-    return next((c for c in candidates if c in available), None)
-
-
-def _is_pre_transaction(props: dict, status_prop: str | None) -> bool | None:
-    """Pre-transaction comes from the Caramel transaction status, not the
-    product tier. Returns None when the status is absent, so 'unknown' stays
-    distinguishable from 'not a pre-transaction'."""
-    if not status_prop:
-        return None
-    value = (props.get(status_prop) or "").strip().lower()
-    if not value:
-        return None
-    return value in PRE_TRANSACTION_VALUES
-
-
-def _completed_at(props: dict, paid_prop: str | None):
-    """A transaction is complete when the buyer paid date is known.
-
-    `closedate` is deliberately not used: it is a sales-pipeline field that moves
-    for reasons unrelated to whether the buyer actually paid, so deriving
-    duration from it would report confidently wrong numbers.
-    """
-    if paid_prop and props.get(paid_prop):
-        return props[paid_prop]
-    return None
-
-
-UPSERT_DEAL = """
-INSERT INTO hubspot_deals (id, pipeline, stage, amount, created_at, closed_at,
-                           owner_id, transaction_type, is_pre_transaction, properties, synced_at)
-VALUES (%(id)s, %(pipeline)s, %(stage)s, %(amount)s, %(created_at)s, %(closed_at)s,
-        %(owner_id)s, %(transaction_type)s, %(is_pre_transaction)s, %(properties)s, now())
-ON CONFLICT (id) DO UPDATE SET
-    stage = EXCLUDED.stage, amount = EXCLUDED.amount, closed_at = EXCLUDED.closed_at,
-    transaction_type = EXCLUDED.transaction_type,
-    is_pre_transaction = EXCLUDED.is_pre_transaction,
-    properties = EXCLUDED.properties, synced_at = now()
-"""
-
 UPSERT_CONTACT = """
 INSERT INTO hubspot_contacts (id, first_name, last_name, email, phones, properties, synced_at)
 VALUES (%(id)s, %(first_name)s, %(last_name)s, %(email)s, %(phones)s, %(properties)s, now())
@@ -166,83 +89,17 @@ def _num(v):
         return None
 
 
-def discover_properties(hs: HubSpotClient) -> tuple[str | None, str | None, set[str]]:
-    """Find the real internal names for the status and buyer-paid-date fields."""
-    payload = hs._request("GET", "/crm/v3/properties/deals")
-    available = {p["name"] for p in payload.get("results", [])}
-    status_prop = _resolve(STATUS_PROPERTY_CANDIDATES, available)
-    paid_prop = _resolve(PAID_DATE_PROPERTY_CANDIDATES, available)
-
-    if not status_prop:
-        matches = sorted(
-            p["name"] for p in payload.get("results", [])
-            if "status" in p["name"].lower() or "caramel" in (p.get("label") or "").lower()
-        )
-        log.warning(
-            "could not resolve the Caramel transaction-status property. "
-            "Candidates in this portal: %s", matches[:20],
-        )
-    if not paid_prop:
-        matches = sorted(
-            p["name"] for p in payload.get("results", [])
-            if "paid" in p["name"].lower() or "paid" in (p.get("label") or "").lower()
-        )
-        log.warning(
-            "could not resolve the buyer-paid-date property. "
-            "Candidates in this portal: %s", matches[:20],
-        )
-    return status_prop, paid_prop, available
-
-
 @click.command()
 @click.option("--probe-sms", is_flag=True, help="Phase 0: check whether HubSpot holds SMS bodies.")
-@click.option("--discover", is_flag=True, help="Resolve portal property names and exit.")
-def main(probe_sms: bool, discover: bool) -> None:
+def main(probe_sms: bool) -> None:
     setup_logging()
     with HubSpotClient() as hs:
         if probe_sms:
             probe(hs)
             return
 
-        status_prop, paid_prop, _ = discover_properties(hs)
-        log.info("resolved status property: %s", status_prop or "NOT FOUND")
-        log.info("resolved buyer-paid-date property: %s", paid_prop or "NOT FOUND")
-        if discover:
-            return
-
-        properties = DEAL_PROPERTIES + [p for p in (status_prop, paid_prop) if p]
-        deals = contacts = links = 0
+        contacts = 0
         with connect() as conn:
-            for d in hs.iter_objects("deals", properties, ["contacts"]):
-                p = d.get("properties", {})
-                with conn.cursor() as cur:
-                    cur.execute(
-                        UPSERT_DEAL,
-                        {
-                            "id": d["id"],
-                            "pipeline": p.get("pipeline"),
-                            "stage": p.get("dealstage"),
-                            "amount": _num(p.get("amount")),
-                            "created_at": p.get("createdate"),
-                            # Completion is the buyer paid date, not closedate.
-                            "closed_at": _completed_at(p, paid_prop),
-                            "owner_id": p.get("hubspot_owner_id"),
-                            "transaction_type": p.get("transaction_type"),
-                            "is_pre_transaction": _is_pre_transaction(p, status_prop),
-                            "properties": json.dumps(p),
-                        },
-                    )
-                deals += 1
-                assoc = ((d.get("associations") or {}).get("contacts") or {}).get("results", [])
-                for a in assoc:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """INSERT INTO hubspot_deal_contacts (deal_id, contact_id, role)
-                               VALUES (%s, %s, 'unknown') ON CONFLICT DO NOTHING""",
-                            (d["id"], a["id"]),
-                        )
-                    links += 1
-
             for c in hs.iter_objects("contacts", CONTACT_PROPERTIES):
                 p = c.get("properties", {})
                 phones = [
@@ -262,7 +119,7 @@ def main(probe_sms: bool, discover: bool) -> None:
                     )
                 contacts += 1
 
-        log.info("synced %d deals, %d contacts, %d associations", deals, contacts, links)
+        log.info("synced %d contacts", contacts)
 
 
 def probe(hs: HubSpotClient) -> None:
@@ -291,13 +148,13 @@ def probe(hs: HubSpotClient) -> None:
             )
             results = payload.get("results", [])
             log.info("%-15s total=%s sampled=%d", obj, payload.get("total"), len(results))
-            for r in results[:2]:
-                props = {k: v for k, v in (r.get("properties") or {}).items() if v}
-                preview = {
-                    k: (str(v)[:90] + "...") if len(str(v)) > 90 else v
-                    for k, v in props.items()
-                }
-                log.info("    %s", preview)
+            populated = Counter(
+                key
+                for result in results
+                for key, value in (result.get("properties") or {}).items()
+                if value
+            )
+            log.info("    populated fields: %s", dict(populated))
         except httpx.HTTPStatusError as exc:
             log.warning("%-15s not accessible: %s", obj, exc.response.status_code)
 

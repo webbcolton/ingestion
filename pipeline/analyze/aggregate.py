@@ -21,13 +21,44 @@ SEVERITY_WEIGHT = {"blocking": 4.0, "high": 3.0, "medium": 2.0, "low": 1.0}
 
 RECURRING = """
 INSERT INTO recurring_issues (theme, period_start, period_end, surface, party,
-                              occurrences, prev_occurrences, trend, avg_severity,
+                              occurrences, affected_transactions, confirmed_transactions,
+                              amount_known_transactions, affected_vehicle_value,
+                              prev_occurrences, trend, avg_severity,
                               example_transaction_ids, computed_at)
+WITH latest_insight AS (
+    SELECT DISTINCT ON (i.transaction_id)
+           i.transaction_id, i.themes, i.surface, i.party, i.severity,
+           i.is_substantive, i.created_at
+    FROM insights i
+    WHERE i.occurred_at >= %(start)s AND i.occurred_at < %(end)s
+    ORDER BY i.transaction_id, i.created_at DESC
+),
+transaction_quality AS (
+    SELECT transaction_id,
+           bool_or(match_method IN ('crm_association', 'hubspot_call_link')) AS has_direct_link
+    FROM transaction_communications
+    GROUP BY transaction_id
+),
+issue_rows AS (
+    SELECT DISTINCT
+           i.transaction_id, theme, i.surface, i.party, i.severity, t.amount,
+           COALESCE(q.has_direct_link, false) AS has_direct_link
+    FROM latest_insight i
+    CROSS JOIN LATERAL unnest(COALESCE(i.themes, ARRAY[]::text[])) AS themes(theme)
+    JOIN transactions t ON t.id = i.transaction_id
+    LEFT JOIN transaction_quality q ON q.transaction_id = i.transaction_id
+    WHERE i.is_substantive
+      AND t.source = 'hubspot_transaction'
+)
 SELECT
     theme,
     %(start)s::date, %(end)s::date,
     surface, party,
     count(*) AS occurrences,
+    count(*) AS affected_transactions,
+    count(*) FILTER (WHERE has_direct_link) AS confirmed_transactions,
+    count(amount) AS amount_known_transactions,
+    sum(amount) AS affected_vehicle_value,
     NULL::integer, NULL::numeric,
     avg(CASE severity
         WHEN 'blocking' THEN 4 WHEN 'high' THEN 3
@@ -36,15 +67,14 @@ SELECT
         CASE severity WHEN 'blocking' THEN 4 WHEN 'high' THEN 3
                       WHEN 'medium' THEN 2 ELSE 1 END DESC))[1:5],
     now()
-FROM (
-    SELECT unnest(themes) AS theme, surface, party, severity, transaction_id
-    FROM insights
-    WHERE is_substantive
-      AND occurred_at >= %(start)s AND occurred_at < %(end)s
-) x
+FROM issue_rows
 GROUP BY theme, surface, party
 ON CONFLICT (theme, period_start, period_end, surface, party) DO UPDATE SET
     occurrences = EXCLUDED.occurrences,
+    affected_transactions = EXCLUDED.affected_transactions,
+    confirmed_transactions = EXCLUDED.confirmed_transactions,
+    amount_known_transactions = EXCLUDED.amount_known_transactions,
+    affected_vehicle_value = EXCLUDED.affected_vehicle_value,
     avg_severity = EXCLUDED.avg_severity,
     example_transaction_ids = EXCLUDED.example_transaction_ids,
     computed_at = now()
@@ -68,6 +98,12 @@ WHERE r.theme = p.theme
 # `status_update` volume is itself an automation signal: every one of those calls
 # is a customer phoning to ask something the product could have told them.
 OPPORTUNITIES = """
+WITH latest_insight AS (
+    SELECT DISTINCT ON (i.transaction_id) i.*
+    FROM insights i
+    WHERE i.occurred_at >= %(start)s AND i.occurred_at < %(end)s
+    ORDER BY i.transaction_id, i.created_at DESC
+)
 SELECT
     i.automation->>'type'           AS automation_type,
     i.surface, i.party,
@@ -81,11 +117,10 @@ SELECT
     (array_agg(i.transaction_id))[1:5]                             AS examples,
     jsonb_agg(i.verbatims->0) FILTER (WHERE jsonb_array_length(i.verbatims) > 0)
                                                                    AS verbatims
-FROM insights i
+FROM latest_insight i
 WHERE i.is_substantive
   AND i.automation->>'type' IS NOT NULL
   AND i.automation->>'type' <> 'none'
-  AND i.occurred_at >= %(start)s AND i.occurred_at < %(end)s
 GROUP BY 1, 2, 3
 ORDER BY occurrences DESC
 """
@@ -146,10 +181,13 @@ def main(period_days: int) -> None:
     log.info("aggregated %s", result)
 
     top = fetch_all(
-        """SELECT theme, surface, party, occurrences, round(avg_severity,2) AS sev, trend
+        """SELECT theme, surface, party, affected_transactions,
+                  confirmed_transactions, amount_known_transactions,
+                  affected_vehicle_value,
+                  round(avg_severity,2) AS sev, trend
            FROM recurring_issues
            WHERE period_end >= current_date
-           ORDER BY occurrences DESC, avg_severity DESC LIMIT 10"""
+           ORDER BY affected_transactions DESC, avg_severity DESC LIMIT 10"""
     )
     if top:
         log.info("top recurring issues:")
@@ -158,8 +196,13 @@ def main(period_days: int) -> None:
             if t["trend"] is not None:
                 arrow = f"  {'+' if t['trend'] >= 0 else ''}{float(t['trend']) * 100:.0f}%"
             log.info(
-                "  %-34s %-13s %-7s n=%-3d sev=%s%s",
-                t["theme"], t["surface"], t["party"], t["occurrences"], t["sev"], arrow,
+                "  %-34s %-13s %-7s txns=%-3d confirmed=%-3d "
+                "value=$%-10.0f coverage=%d/%d sev=%s%s",
+                t["theme"], t["surface"], t["party"], t["affected_transactions"],
+                t["confirmed_transactions"],
+                float(t["affected_vehicle_value"] or 0),
+                t["amount_known_transactions"], t["affected_transactions"],
+                t["sev"], arrow,
             )
 
     opps = fetch_all(

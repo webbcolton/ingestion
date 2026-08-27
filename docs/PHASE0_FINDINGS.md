@@ -42,8 +42,8 @@ Two consequences:
 2. **SMS needs no phone matching.** The transaction association is stated on the
    record.
 
-The pipeline reads the REST API with a private app token, which has no such
-type restriction. Required scope: `sales-email-read`.
+The pipeline reads the REST API with a service key (or legacy private app
+token), which has no such type restriction. Required scope: `sales-email-read`.
 
 **Still to confirm:** whether HubSpot logs *all* texts or only some. Run
 `python -m pipeline.ingest.hubspot_communications --probe` and compare the implied
@@ -66,7 +66,7 @@ Confirmed property names (previously guessed, and guessed wrong):
 
 | Concept | Property | Values / meaning |
 |---|---|---|
-| Pre-transaction | `transaction_status` | `Pre-Transaction` · `Active` · `Inactive` · `Completed` |
+| Lifecycle / pre-transaction | `transaction_status_caramel` | `pre-transaction` · `active` · `inactive` · `completed` (`transaction_status` is currently empty) |
 | Completion | `buyer_first_paid_date` | "when the buyer first paid (GMV recognition)" |
 | True start | `transaction_created_timestamp` | "when transaction was created in Caramel's system" |
 | Payment | `buyer_payment_status`, `buyer_payment_processor` | `not_initiated`/`pending`/`succeeded`; `wire`/`clerq`/`cashiers_check`/`zelle` |
@@ -119,8 +119,8 @@ share came from each, so the ratio is visible rather than assumed.
   These support inboxes are a possible third input alongside calls and SMS, still
   unsized.
 - **"Customer conversation data" AI setting is disabled**, blocking SQL-level
-  access to call objects and conversation content. Does not affect a private app
-  token.
+  access to call objects and conversation content. Does not affect a service key
+  or private app token.
 
 ## Still open
 

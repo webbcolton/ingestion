@@ -43,15 +43,17 @@ Persist in the URL so a filtered view is shareable.
 
 ### 1. Overview
 - KPI row: substantive conversations, distinct transactions affected, blocking
-  issues, median transaction duration (days).
+  issues, affected vehicle value, median transaction duration (days).
 - Trend: stacked area of occurrences by theme over time.
-- **Top recurring issues** table: theme, surface, party, occurrences, trend arrow
+- **Top recurring issues** table: theme, surface, party, distinct affected
+  transactions, confirmed transactions, affected vehicle value, value coverage, trend arrow
   (`recurring_issues.trend`, a signed ratio vs the prior period), avg severity.
   Row click → Issue detail.
 - Split bars: eBay flow vs Caramel flow, and buyer vs seller.
 
 ### 2. Issue detail
-- Header: theme, surface → sub-surface, occurrence count, trend.
+- Header: theme, surface → sub-surface, affected transaction count, affected
+  vehicle value, value coverage, trend.
 - **Verbatim evidence** — the most important element on the page. Quote cards
   showing `redacted_quote` with the speaker label. These are validated to appear
   verbatim in the source, so present them as real quotes.
@@ -91,3 +93,13 @@ server-side.
 - Empty states matter here: a filter combination with no results is common and
   should say which filter to relax.
 - Severity is ordinal — use a sequential ramp, not categorical colors.
+- “Affected vehicle value” is the sum of authoritative `vehicle_price` for
+  distinct transactions carrying the issue. It measures value exposed to the
+  issue, not GMV proven lost because of it. Show coverage as
+  `amount_known_transactions / affected_transactions`.
+- “Confirmed transactions” is the conservative subset with at least one
+  HubSpot-asserted SMS association or exact Aircall-to-HubSpot call link. Show
+  it alongside the broader affected count so inferred associations never look
+  like ground truth.
+- Shared Supabase data rounds affected vehicle value to the nearest $10k and
+  suppresses groups with fewer than three known values. Exact totals stay local.

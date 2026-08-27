@@ -4,8 +4,12 @@ These encode two corrections that were expensive to find: the transaction is the
 Caramel record (not the deal), and a stated CRM association always beats a
 phone-number inference.
 """
+from datetime import UTC, datetime, timedelta
+
 from pipeline.db import fetch_all, fetch_one
-from pipeline.ingest.hubspot_transactions import is_pre_transaction
+from pipeline.ingest.hubspot_transactions import canonical_status, is_pre_transaction
+from pipeline.ingest.threading import _pick_explicit_transaction
+from pipeline.resolve.transactions import association_confidence
 
 
 def test_pre_transaction_uses_the_real_status_enum():
@@ -18,6 +22,51 @@ def test_pre_transaction_uses_the_real_status_enum():
     # Unknown stays distinct from "no" — a null is not a negative.
     assert is_pre_transaction(None) is None
     assert is_pre_transaction("") is None
+
+
+def test_status_falls_back_to_live_caramel_field():
+    assert canonical_status(None, "pre-transaction") == "Pre-Transaction"
+    assert canonical_status("", "completed") == "Completed"
+    assert canonical_status("Active", "inactive") == "Active"
+    assert canonical_status(None, None) is None
+
+
+def test_contact_inference_never_masquerades_as_crm_truth():
+    assert association_confidence("crm_association") == ("crm_association", 1.0)
+    assert association_confidence("contact_window") == ("contact_window", 0.85)
+    assert association_confidence("contact_nearest") == ("contact_nearest", 0.4)
+
+
+def test_multi_transaction_association_requires_one_window_winner():
+    occurred_at = datetime(2026, 8, 1, tzinfo=UTC)
+    transactions = {
+        "near": {
+            "txn_id": "near",
+            "created_at": occurred_at - timedelta(days=3),
+            "completed_at": occurred_at + timedelta(days=3),
+        },
+        "far": {
+            "txn_id": "far",
+            "created_at": occurred_at - timedelta(days=100),
+            "completed_at": occurred_at - timedelta(days=90),
+        },
+    }
+
+    assert _pick_explicit_transaction(
+        ["far", "near"], occurred_at, transactions
+    ) == ("near", "crm_association_window")
+    assert _pick_explicit_transaction(
+        ["near", "near"], occurred_at, transactions
+    ) == ("near", "crm_association")
+
+    transactions["also_near"] = {
+        "txn_id": "also_near",
+        "created_at": occurred_at - timedelta(days=1),
+        "completed_at": None,
+    }
+    assert _pick_explicit_transaction(
+        ["near", "also_near"], occurred_at, transactions
+    ) is None
 
 
 def test_transactions_are_keyed_on_the_caramel_record():
@@ -61,7 +110,7 @@ def test_crm_association_outranks_phone_inference():
     by_method = {r["match_method"]: float(r["confidence"]) for r in rows}
     assert "crm_association" in by_method, "the association path never fired"
     assert by_method["crm_association"] == 1.0
-    for inferred in ("deal_contact_phone", "time_window"):
+    for inferred in ("txn_contact_phone", "time_window"):
         if inferred in by_method:
             assert by_method["crm_association"] > by_method[inferred]
 

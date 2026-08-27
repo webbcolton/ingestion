@@ -11,13 +11,14 @@ Resolution order, most to least trustworthy:
      This is the primary path for SMS, since logged-SMS records carry a direct
      transaction association. Confidence 1.0.
   1. `hubspot_call_link` — the Aircall<->HubSpot integration logged this exact
-     call against a deal, and embedded the Aircall call id in the engagement
-     body. Also an identity mapping. Confidence 1.0.
-  2. `deal_contact_phone` — the phone belongs to a contact associated with a deal
-     whose open window contains the communication. Confidence 0.95.
-  3. `time_window` — phone matches a deal contact but the timestamp falls outside
-     the deal window; nearest deal wins, with confidence decaying by distance.
-  4. `pseudo` — no deal matched. We synthesize a transaction from
+     call against a transaction, and embedded the Aircall call id in the
+     engagement body. Also an identity mapping. Confidence 1.0.
+  2. `txn_contact_phone` — the phone belongs to a contact associated with a
+     transaction whose open window contains the communication. Confidence 0.95.
+  3. `time_window` — phone matches a transaction contact but the timestamp falls
+     outside the transaction window; nearest wins, with confidence decaying by
+     distance.
+  4. `pseudo` — no transaction matched. We synthesize one from
      (phone, 30-day window) so the conversation is still analyzable rather than
      dropped, flagged clearly so it never masquerades as CRM truth.
 """
@@ -32,61 +33,82 @@ from pipeline.db import connect, fetch_all
 from pipeline.util import log, setup_logging
 
 PSEUDO_WINDOW_DAYS = 30
-# A deal stays "open" for matching from creation until close, plus a grace period
-# for the follow-up conversations that happen after a deal closes.
 POST_CLOSE_GRACE = timedelta(days=30)
 PRE_CREATE_GRACE = timedelta(days=7)
+ASSOCIATION_CONFIDENCE = {
+    "crm_association": 1.0,
+    "crm_association_window": 0.95,
+    "contact_sole": 0.95,
+    "contact_window": 0.85,
+    "contact_recent": 0.6,
+    "contact_nearest": 0.4,
+    "legacy_association": 0.5,
+}
 
 
 @dataclass
 class Candidate:
-    deal_id: str
+    txn_id: str
     started_at: object
     completed_at: object
     role: str
-    stage: str | None
+    status: str | None
     is_pre_transaction: bool | None
     amount: object
 
 
-def load_comm_associations() -> dict[tuple[str, str], str]:
-    """(comm_type, comm_id) -> transaction id, straight from HubSpot associations.
+def association_confidence(method: str | None) -> tuple[str, float]:
+    method = method if method in ASSOCIATION_CONFIDENCE else "legacy_association"
+    return method, ASSOCIATION_CONFIDENCE[method]
 
-    Covers SMS threads built from HubSpot communications, which carry the
-    transaction association on the record itself.
+
+def load_comm_associations() -> dict[tuple[str, str], tuple[str, str, float]]:
+    """(comm_type, comm_id) -> transaction id, method, and confidence.
+
+    Only ``crm_association`` is HubSpot-asserted truth. Contact-based methods
+    are useful inference, but must remain distinguishable in issue incidence
+    and GMV reporting.
     """
     rows = fetch_all(
-        """SELECT id AS comm_id, hs_transaction_id
+        """SELECT id AS comm_id, hs_transaction_id, hs_txn_match_method
            FROM sms_threads WHERE hs_transaction_id IS NOT NULL"""
     )
-    return {("sms_thread", r["comm_id"]): f"txn:{r['hs_transaction_id']}" for r in rows}
+    associations = {}
+    for r in rows:
+        method, confidence = association_confidence(r["hs_txn_match_method"])
+        associations[("sms_thread", r["comm_id"])] = (
+            f"txn:{r['hs_transaction_id']}",
+            method,
+            confidence,
+        )
+    return associations
 
 
 def load_transaction_facts() -> dict[str, Candidate]:
     """Caramel transaction records, keyed by the `txn:<id>` form used downstream."""
     rows = fetch_all(
         """SELECT id, transaction_status, created_at, buyer_first_paid_date,
-                  buyer_payment_amount
+                  COALESCE(vehicle_price, buyer_payment_amount) AS vehicle_value
            FROM hubspot_transactions"""
     )
     facts = {}
     for r in rows:
         status = r["transaction_status"]
         facts[f"txn:{r['id']}"] = Candidate(
-            deal_id=r["id"],
+            txn_id=r["id"],
             started_at=r["created_at"],
             completed_at=r["buyer_first_paid_date"],
             role="unknown",
-            stage=status,
+            status=status,
             is_pre_transaction=(status or "").strip().lower() == "pre-transaction"
             if status else None,
-            amount=r["buyer_payment_amount"],
+            amount=r["vehicle_value"],
         )
     return facts
 
 
 def load_call_links() -> dict[str, tuple[str, str]]:
-    """aircall_call_id -> (deal_id, role). The exact mapping, where it exists.
+    """aircall_call_id -> (txn_id, role). The exact mapping, where it exists.
 
     Phase 0 found 133,796 HubSpot call engagements carrying the Aircall call id,
     so for calls this replaces the phone/time-window heuristic entirely and
@@ -94,56 +116,43 @@ def load_call_links() -> dict[str, tuple[str, str]]:
     """
     rows = fetch_all(
         """
-        SELECT hc.aircall_call_id, hc.deal_ids[1] AS deal_id,
-               coalesce(dc.role, 'unknown') AS role
+        SELECT hc.aircall_call_id, hc.transaction_ids[1] AS txn_id
         FROM hubspot_calls hc
-        LEFT JOIN hubspot_deal_contacts dc
-               ON dc.deal_id = hc.deal_ids[1]
-              AND dc.contact_id = hc.contact_ids[1]
         WHERE hc.aircall_call_id IS NOT NULL
-          AND array_length(hc.deal_ids, 1) > 0
+          AND array_length(hc.transaction_ids, 1) > 0
         """
     )
-    return {str(r["aircall_call_id"]): (r["deal_id"], r["role"]) for r in rows}
-
-
-def load_deal_facts() -> dict[str, Candidate]:
-    rows = fetch_all(
-        """SELECT id, created_at, closed_at, stage, is_pre_transaction, amount
-           FROM hubspot_deals"""
-    )
-    return {
-        r["id"]: Candidate(
-            deal_id=r["id"], started_at=r["created_at"], completed_at=r["closed_at"],
-            role="unknown", stage=r["stage"],
-            is_pre_transaction=r["is_pre_transaction"], amount=r["amount"],
-        )
-        for r in rows
-    }
+    return {str(r["aircall_call_id"]): (r["txn_id"], "unknown") for r in rows}
 
 
 def load_phone_index() -> dict[str, list[Candidate]]:
-    """phone -> candidate deals, via HubSpot contact associations."""
+    """phone -> candidate transactions, via HubSpot contact associations.
+
+    Joins contacts to transactions through hubspot_transactions.contact_ids,
+    which stores the direct CRM association.
+    """
     rows = fetch_all(
         """
-        SELECT c.phones, dc.deal_id, dc.role, d.created_at, d.closed_at,
-               d.stage, d.is_pre_transaction, d.amount
+        SELECT c.phones, ht.id AS txn_id, ht.created_at, ht.buyer_first_paid_date,
+               ht.transaction_status,
+               COALESCE(ht.vehicle_price, ht.buyer_payment_amount) AS vehicle_value
         FROM hubspot_contacts c
-        JOIN hubspot_deal_contacts dc ON dc.contact_id = c.id
-        JOIN hubspot_deals d ON d.id = dc.deal_id
+        JOIN hubspot_transactions ht ON c.id = ANY(ht.contact_ids)
         WHERE c.phones IS NOT NULL AND array_length(c.phones, 1) > 0
         """
     )
     index: dict[str, list[Candidate]] = {}
     for r in rows:
+        status = r["transaction_status"]
         cand = Candidate(
-            deal_id=r["deal_id"],
+            txn_id=r["txn_id"],
             started_at=r["created_at"],
-            completed_at=r["closed_at"],
-            role=r["role"] or "unknown",
-            stage=r["stage"],
-            is_pre_transaction=r["is_pre_transaction"],
-            amount=r["amount"],
+            completed_at=r["buyer_first_paid_date"],
+            role="unknown",
+            status=status,
+            is_pre_transaction=(status or "").strip().lower() == "pre-transaction"
+            if status else None,
+            amount=r["vehicle_value"],
         )
         for phone in r["phones"] or []:
             index.setdefault(phone, []).append(cand)
@@ -151,11 +160,11 @@ def load_phone_index() -> dict[str, list[Candidate]]:
 
 
 def choose(candidates: list[Candidate], occurred_at) -> tuple[Candidate | None, str, float]:
-    """Pick the deal this communication most likely belongs to.
+    """Pick the transaction this communication most likely belongs to.
 
-    The hard case is a repeat customer whose phone maps to several deals. We
-    prefer the deal whose window actually contains the timestamp; failing that,
-    the nearest one, with confidence falling off as the gap grows.
+    The hard case is a repeat customer whose phone maps to several transactions.
+    We prefer the transaction whose window actually contains the timestamp;
+    failing that, the nearest one, with confidence falling off as the gap grows.
     """
     if not candidates or occurred_at is None:
         return None, "pseudo", 0.0
@@ -171,14 +180,11 @@ def choose(candidates: list[Candidate], occurred_at) -> tuple[Candidate | None, 
         containing.append(c)
 
     if len(containing) == 1:
-        return containing[0], "deal_contact_phone", 0.95
+        return containing[0], "txn_contact_phone", 0.95
     if len(containing) > 1:
-        # Ambiguous: several open deals for one phone. Prefer the most recently
-        # started, but drop confidence so it lands in the review queue.
         best = max(containing, key=lambda c: c.started_at or occurred_at)
-        return best, "deal_contact_phone", 0.6
+        return best, "txn_contact_phone", 0.6
 
-    # Nothing contains it — fall back to nearest by start date.
     def distance(c: Candidate) -> float:
         ref = c.started_at or c.completed_at
         return abs((occurred_at - ref).total_seconds()) if ref else float("inf")
@@ -192,9 +198,9 @@ def choose(candidates: list[Candidate], occurred_at) -> tuple[Candidate | None, 
 
 
 UPSERT_TXN = """
-INSERT INTO transactions (id, source, deal_id, status, is_pre_transaction, amount,
+INSERT INTO transactions (id, source, hs_transaction_id, status, is_pre_transaction, amount,
                           started_at, completed_at, phones, updated_at)
-VALUES (%(id)s, %(source)s, %(deal_id)s, %(status)s, %(is_pre_transaction)s, %(amount)s,
+VALUES (%(id)s, %(source)s, %(hs_transaction_id)s, %(status)s, %(is_pre_transaction)s, %(amount)s,
         %(started_at)s, %(completed_at)s, %(phones)s, now())
 ON CONFLICT (id) DO UPDATE SET
     status = EXCLUDED.status,
@@ -219,12 +225,12 @@ ON CONFLICT (comm_type, comm_id) DO UPDATE SET
 def resolve_all() -> dict:
     index = load_phone_index()
     call_links = load_call_links()
-    deal_facts = load_deal_facts()
     comm_assoc = load_comm_associations()
     txn_facts = load_transaction_facts()
     stats = {
-        "matched": 0, "crm_association": 0, "exact_call_link": 0, "pseudo": 0,
-        "low_confidence": 0, "unresolved": 0,
+        "matched": 0, "crm_association": 0, "inferred_association": 0,
+        "exact_call_link": 0, "pseudo": 0, "low_confidence": 0,
+        "missing_association": 0, "unresolved": 0,
     }
 
     comms = fetch_all(
@@ -232,8 +238,6 @@ def resolve_all() -> dict:
         SELECT 'call' AS comm_type, id::text AS comm_id, e164, started_at AS occurred_at
         FROM calls WHERE e164 IS NOT NULL
         UNION ALL
-        -- A HubSpot-sourced thread carries its transaction association directly and
-        -- may have no phone number at all, so it must not be filtered out on e164.
         SELECT 'sms_thread', id, e164, started_at FROM sms_threads
         WHERE e164 IS NOT NULL OR hs_transaction_id IS NOT NULL
         ORDER BY occurred_at
@@ -242,58 +246,76 @@ def resolve_all() -> dict:
 
     with connect() as conn:
         for comm in comms:
-            # The CRM already knows. Nothing beats a stated association.
-            assoc_txn = comm_assoc.get((comm["comm_type"], comm["comm_id"]))
-            if assoc_txn and assoc_txn in txn_facts:
-                cand = txn_facts[assoc_txn]
+            association = comm_assoc.get((comm["comm_type"], comm["comm_id"]))
+            if association:
+                assoc_txn, method, confidence = association
+                if assoc_txn not in txn_facts:
+                    # A stated or inferred transaction id must never silently
+                    # fall through and be reassigned by phone. Sync the missing
+                    # transaction, then resolve again.
+                    stats["missing_association"] += 1
+                    stats["unresolved"] += 1
+                    continue
                 with conn.cursor() as cur:
                     cur.execute(
                         LINK,
                         {
                             "transaction_id": assoc_txn,
                             "comm_type": comm["comm_type"], "comm_id": comm["comm_id"],
-                            "party": "unknown", "match_method": "crm_association",
-                            "confidence": 1.0, "occurred_at": comm["occurred_at"],
+                            "party": "unknown", "match_method": method,
+                            "confidence": confidence, "occurred_at": comm["occurred_at"],
                         },
                     )
                 stats["matched"] += 1
-                stats["crm_association"] += 1
+                if method == "crm_association":
+                    stats["crm_association"] += 1
+                else:
+                    stats["inferred_association"] += 1
+                if confidence < 0.7:
+                    stats["low_confidence"] += 1
                 continue
 
-            # An exact CRM link for this call beats any phone-based inference.
             link = call_links.get(comm["comm_id"]) if comm["comm_type"] == "call" else None
-            if link and link[0] in deal_facts:
-                deal_id, role = link
-                cand = deal_facts[deal_id]
-                cand.role = role
-                method, confidence = "hubspot_call_link", 1.0
-                stats["exact_call_link"] += 1
+            if link:
+                txn_id_str, role = link
+                full_txn_id = f"txn:{txn_id_str}"
+                if full_txn_id in txn_facts:
+                    cand = txn_facts[full_txn_id]
+                    cand.role = role
+                    method, confidence = "hubspot_call_link", 1.0
+                    stats["exact_call_link"] += 1
+                else:
+                    cand, method, confidence = choose(
+                        index.get(comm["e164"], []), comm["occurred_at"]
+                    )
             else:
                 cand, method, confidence = choose(
-                    index.get(comm["e164"], []), comm["occurred_at"]
+                    index.get(comm["e164"], []) if comm["e164"] else [],
+                    comm["occurred_at"],
                 )
 
             if cand is None:
-                if comm["occurred_at"] is None:
+                if comm["occurred_at"] is None or not comm["e164"]:
                     stats["unresolved"] += 1
                     continue
                 bucket = comm["occurred_at"].strftime("%Y%m")
                 txn_id = f"pseudo:{comm['e164']}:{bucket}"
                 row = {
-                    "id": txn_id, "source": "pseudo", "deal_id": None, "status": None,
-                    "is_pre_transaction": None, "amount": None,
+                    "id": txn_id, "source": "pseudo", "hs_transaction_id": None,
+                    "status": None, "is_pre_transaction": None, "amount": None,
                     "started_at": comm["occurred_at"], "completed_at": None,
                     "phones": [comm["e164"]],
                 }
                 party, method, confidence = "unknown", "pseudo", 0.3
                 stats["pseudo"] += 1
             else:
-                txn_id = f"deal:{cand.deal_id}"
+                txn_id = f"txn:{cand.txn_id}"
                 row = {
-                    "id": txn_id, "source": "hubspot_deal", "deal_id": cand.deal_id,
-                    "status": cand.stage, "is_pre_transaction": cand.is_pre_transaction,
+                    "id": txn_id, "source": "hubspot_transaction",
+                    "hs_transaction_id": cand.txn_id,
+                    "status": cand.status, "is_pre_transaction": cand.is_pre_transaction,
                     "amount": cand.amount, "started_at": cand.started_at,
-                    "completed_at": cand.completed_at, "phones": [comm["e164"]],
+                    "completed_at": cand.completed_at, "phones": [comm["e164"]] if comm["e164"] else [],
                 }
                 party = cand.role
                 stats["matched"] += 1
@@ -321,13 +343,16 @@ def main() -> None:
     total = stats["matched"] + stats["pseudo"]
     rate = (stats["matched"] / total * 100) if total else 0
     exact = stats["crm_association"] + stats["exact_call_link"]
+    phone_inferred = stats["matched"] - exact - stats["inferred_association"]
     log.info(
         "resolved %d communications: %d matched (%.1f%%) — %d by CRM association, "
-        "%d by Aircall call link, %d by phone inference; %d pseudo, "
-        "%d low-confidence needing review, %d unresolved",
+        "%d by Aircall call link, %d by contact association inference, "
+        "%d by phone inference; %d pseudo, %d low-confidence needing review, "
+        "%d missing linked transactions, %d unresolved",
         total, stats["matched"], rate, stats["crm_association"],
-        stats["exact_call_link"], stats["matched"] - exact, stats["pseudo"],
-        stats["low_confidence"], stats["unresolved"],
+        stats["exact_call_link"], stats["inferred_association"], phone_inferred,
+        stats["pseudo"], stats["low_confidence"], stats["missing_association"],
+        stats["unresolved"],
     )
     if total:
         log.info(

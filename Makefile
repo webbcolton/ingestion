@@ -1,4 +1,5 @@
-.PHONY: help venv db-up db-down migrate demo pipeline test lint webhook clean
+.PHONY: help venv db-up db-down migrate demo pipeline webhook probe-sms backfill \
+	association-report calibrate evaluate publish test lint clean
 
 VENV ?= .venv
 PY   := $(VENV)/bin/python
@@ -38,6 +39,7 @@ pipeline: ## Run the real incremental pipeline (requires credentials)
 	$(PY) -m pipeline.ingest.hubspot
 	$(PY) -m pipeline.ingest.hubspot_transactions
 	$(PY) -m pipeline.ingest.hubspot_communications
+	$(PY) -m pipeline.ingest.hubspot_calls
 	$(PY) -m pipeline.ingest.threading
 	$(PY) -m pipeline.transcribe.scribe
 	$(PY) -m pipeline.resolve.transactions
@@ -58,11 +60,17 @@ backfill: ## Full historical backfill (Aircall keeps ~6 months of recordings)
 	$(PY) -m pipeline.ingest.hubspot_calls
 	$(PY) -m pipeline.transcribe.scribe --limit 10000
 
+association-report: ## Generate a no-write SMS-to-transaction review report
+	$(PY) -m hubspot_workflows.backfill_sms_associations report
+
 calibrate: ## Draw a review sample for hand-labeling
 	$(PY) -m pipeline.label.sample draw
 
 evaluate: ## Score model labels against your gold set
 	$(PY) -m pipeline.label.evaluate
+
+publish: ## Publish the redacted dashboard dataset to Supabase
+	$(PY) -m pipeline.publish.to_supabase
 
 test: ## Run the test suite
 	$(PY) -m pytest pipeline/tests -q
